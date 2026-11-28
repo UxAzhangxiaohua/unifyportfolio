@@ -3,7 +3,7 @@ import type { AccountSnapshot } from '../types';
 import { EXCHANGES } from '../lib/exchanges';
 import { fmtCompact, fmtSigned, fmtUSD, pnlClass } from '../lib/format';
 import { fmtLev } from '../lib/exposure';
-import { riskAccounts, type AccountRisk, type RiskGroup } from '../lib/risk';
+import { liqTone, riskAccounts, type AccountRisk, type RiskGroup } from '../lib/risk';
 import { tr } from '../lib/i18n';
 import { CardHeader, EmptyState } from './ui';
 
@@ -17,7 +17,7 @@ function M({ label, value, foot, hint }: { label: string; value: ReactNode; foot
   );
 }
 
-const liqClass = (d: number) => (d < 10 ? 'text-loss' : d < 25 ? 'text-delayed' : 'text-text-primary');
+const TIER = () => [tr('安全', 'safe'), tr('警戒', 'warn'), tr('危险', 'danger'), tr('极危', 'critical')];
 
 function GroupBlock({ r, g, kind, titled }: { r: AccountRisk; g: RiskGroup; kind: 'perp' | 'cfd'; titled: boolean }) {
   const mPct = g.equity > 0 ? g.margin / g.equity : null;
@@ -42,11 +42,13 @@ function GroupBlock({ r, g, kind, titled }: { r: AccountRisk; g: RiskGroup; kind
           <M label={tr('保证金率', 'Margin level')} value={r.marginLevel != null ? `${r.marginLevel >= 10000 ? r.marginLevel.toFixed(0) : r.marginLevel.toFixed(1)}%` : '—'}
             hint={tr('权益 ÷ 已用保证金', 'Equity ÷ used margin')} foot={titled ? <>{tr('浮盈亏', 'uPnL')} <span className={`num ${pnlClass(g.upl)}`}>{fmtSigned(g.upl)}</span></> : undefined} />
         ) : r.liq != null ? (
-          <M label={tr('最近强平', 'Nearest liq.')} value={<span className={liqClass(r.liq)}>{r.liq.toFixed(1)}%</span>}
-            hint={tr('标记价距强平价的最小距离', 'Smallest distance from mark to liquidation price')} foot={r.liqSymbol ?? undefined} />
+          <M label={tr('最近强平', 'Nearest liq.')} value={<span className={liqTone(r.liq, r.liqTier)}>{r.liq.toFixed(1)}%</span>}
+            hint={tr('距强平还差的标的不利波动（全仓时取交易所强平价与全仓同向缓冲中较近者；杠杆 ETF 按其倍数折算）', 'Adverse move of the underlying left before liquidation (cross: the nearer of the venue liq price and the all-positions buffer; leveraged ETFs scaled by their factor)')}
+            foot={<>{r.liqSymbol}{r.liqTier != null && r.liqTier > 0 ? ` · ${TIER()[r.liqTier]}` : ''}</>} />
         ) : r.nextFunding != null ? (
           <M label={tr('下一轮资金费', 'Next funding')} value={<span className={pnlClass(r.nextFunding)}>{fmtSigned(r.nextFunding)}</span>} />
         ) : <M label={tr('最近强平', 'Nearest liq.')} value={<span className="text-text-muted">—</span>} />}
+        {kind === 'perp' && r.a.risk && <MmrMetrics r={r} />}
       </div>
       {mPct != null && (
         <div className="h-1 rounded-full overflow-hidden bg-bg-inset" title={tr('保证金占权益', 'Margin ÷ equity')}>
@@ -54,6 +56,22 @@ function GroupBlock({ r, g, kind, titled }: { r: AccountRisk; g: RiskGroup; kind
         </div>
       )}
     </div>
+  );
+}
+
+/** Cross-margin maintenance: MMR (liquidation at 100 %) and the all-positions buffer */
+function MmrMetrics({ r }: { r: AccountRisk }) {
+  const k = r.a.risk!;
+  const mmr = k.mmr == null ? null : k.mmr * 100;
+  const tone = k.mmrTier >= 2 ? 'text-loss' : k.mmrTier === 1 ? 'text-delayed' : '';
+  return (
+    <>
+      <M label="MMR" value={<span className={tone}>{mmr == null ? '—' : `${mmr < 10 ? mmr.toFixed(2) : mmr.toFixed(1)}%`}</span>}
+        hint={tr(`维持保证金 ÷ 保证金余额，100% 强平；报警线 ${k.mmrLevels.join(' / ')}%`, `Maintenance margin ÷ margin balance, liquidation at 100 %; alert lines ${k.mmrLevels.join(' / ')}%`)}
+        foot={r.a.maintMargin != null ? <>{tr('维持', 'MM')} <span className="num">{fmtCompact(r.a.maintMargin)}</span></> : undefined} />
+      <M label={tr('同向缓冲', 'Same-side buffer')} value={k.buffer == null ? '—' : `${k.buffer.toFixed(1)}%`}
+        hint={tr('同方向的全仓合约（反向 ETF 空单算多头）一起逆向波动多少会触发强平，另一方向不动：(保证金余额 − 维持保证金) ÷ 该方向 Σ|名义 × ETF 倍数|，取多空两方向中较小者', 'How far all cross positions on one side (short inverse ETF = long) can move against you together, other side flat, before liquidation: (margin balance − MM) ÷ that side\'s Σ|notional × ETF factor|, the smaller side result')} />
+    </>
   );
 }
 

@@ -68,6 +68,32 @@ export interface Position {
   slPnl?: number | null;
   assetClass: AssetClass;
   option?: OptionDetails;
+  /** Perps / futures: stock / crypto / xau from venue metadata */
+  category?: 'stock' | 'crypto' | 'xau' | 'option';
+  maintMargin?: number | null;
+  /** Backend liquidation tiers (backend liquidation.ts) */
+  liq?: LiqRisk;
+}
+
+/** Distances in %: adverse move of the underlying (leveraged-ETF perps ÷ their factor) */
+export interface LiqRisk {
+  /** Venue liquidation price vs mark */
+  venueDistance: number | null;
+  /** min(venue distance, account cross buffer) ÷ ETF factor */
+  distance: number | null;
+  /** 0 safe · 1 warn · 2 danger · 3 critical */
+  tier: number;
+  levels: number[];
+  tierClass: string;
+}
+
+export interface AccountLiqRisk {
+  /** Maintenance margin ÷ margin balance (fraction; 1 = liquidation) */
+  mmr: number | null;
+  mmrTier: number;
+  mmrLevels: number[];
+  /** % move of every cross position against it at once that liquidates the account */
+  buffer: number | null;
 }
 
 /** CFD / margin account metrics (Bitget CFD, Bybit TradFi). Monetary values in USD. */
@@ -118,6 +144,9 @@ export interface AccountSnapshot {
   warnings?: string[];
   /** Present for CFD / margin-broker accounts (one per CFD sub-account) */
   cfd?: CfdAccountState[];
+  maintMargin?: number | null;
+  marginBalance?: number | null;
+  risk?: AccountLiqRisk;
 }
 
 export type TransferState = 'in_transit' | 'completed' | 'external_out' | 'external_in' | 'failed';

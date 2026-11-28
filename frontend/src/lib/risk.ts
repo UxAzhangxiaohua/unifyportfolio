@@ -55,6 +55,8 @@ export interface AccountRisk {
   /** Nearest liquidation distance (%) over perps */
   liq: number | null;
   liqSymbol: string | null;
+  /** Backend tier of that position (0 safe … 3 critical); null = no backend tiers */
+  liqTier: number | null;
   nextFunding: number | null;
   /** CFD account margin level (lowest), % */
   marginLevel: number | null;
@@ -89,17 +91,18 @@ export function accountRisk(a: AccountSnapshot): AccountRisk {
     lev: perpEquity > 0 ? perpX.gross / perpEquity : null, upl: perpX.upl + optUpl,
   };
 
-  let liq: number | null = null, liqSymbol: string | null = null;
+  let liq: number | null = null, liqSymbol: string | null = null, liqTier: number | null = null;
   for (const p of perps) {
-    const d = liqDistance(p);
-    if (d != null && (liq == null || d < liq)) { liq = d; liqSymbol = p.symbol; }
+    // Backend distance (underlying move, capped by the cross buffer) when present, else mark → liq price
+    const d = p.liq ? p.liq.distance : liqDistance(p);
+    if (d != null && (liq == null || d < liq)) { liq = d; liqSymbol = p.symbol; liqTier = p.liq?.tier ?? null; }
   }
   const nf = perps.filter((p) => p.nextFunding != null);
   const levels = cfdStates.map((c) => c.marginLevel).filter((v): v is number => v != null);
   return {
     a, perps, cfds, options, perp, cfd,
     upl: perp.upl + (cfd?.upl ?? 0),
-    liq, liqSymbol,
+    liq, liqSymbol, liqTier,
     nextFunding: nf.length ? nf.reduce((s, p) => s + (p.nextFunding as number), 0) : null,
     marginLevel: levels.length ? Math.min(...levels) : null,
   };
@@ -192,3 +195,13 @@ export function byUnderlying(accounts: AccountSnapshot[]): UnderlyingRow[] {
   for (const r of m.values()) r.net = r.perp + r.cfd + r.opt;
   return [...m.values()].sort((x, y) => (y.long + y.short) - (x.long + x.short));
 }
+
+/** Text colour for a liquidation distance: backend tier when known, else fixed 10 / 25 % lines */
+export function liqTone(d: number | null, tier: number | null | undefined, muted = false): string {
+  if (d == null) return 'text-text-muted';
+  if (tier != null) return tier >= 2 ? 'text-loss' : tier === 1 ? 'text-delayed' : muted ? 'text-text-muted' : 'text-text-primary';
+  return d < 10 ? 'text-loss' : d < 25 ? 'text-delayed' : muted ? 'text-text-muted' : 'text-text-primary';
+}
+
+/** Liquidation distance shown in tables: backend underlying distance when present, else mark → liq price */
+export const effLiq = (p: Position): number | null => (p.liq ? p.liq.distance : liqDistance(p));

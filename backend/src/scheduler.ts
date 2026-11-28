@@ -8,7 +8,8 @@ import { BybitConnector } from './connectors/bybit.js';
 import { BitgetConnector } from './connectors/bitget.js';
 import { MT5Connector } from './connectors/mt5.js';
 import { cacheSet } from './cache.js';
-import { checkMarginAlerts, initAlerts } from './alerts.js';
+import { checkLiqAlerts, checkMarginAlerts, initAlerts } from './alerts.js';
+import { annotateLiquidation } from './liquidation.js';
 import { STALE_MARKER } from './connectors/base.js';
 import { transfersObserve, transfersSince } from './transfers.js';
 import { tradesObserveVenue, tradesSince } from './trades.js';
@@ -71,8 +72,10 @@ async function fetchAndCacheOnce(connector: BaseConnector, accountId: string): P
   if (flowErr && !snapshot.error) {
     snapshot.warnings = [...(snapshot.warnings ?? []), `Deposit/withdrawal history: ${flowErr}`.substring(0, 300)];
   }
+  annotateLiquidation(snapshot);
   cacheSet(snapshot);
   checkMarginAlerts(snapshot);
+  checkLiqAlerts(snapshot);
 }
 
 const TRADES_INTERVAL_MS = 5 * 60_000;

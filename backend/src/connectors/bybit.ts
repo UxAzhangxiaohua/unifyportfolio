@@ -28,6 +28,8 @@ interface BybitWallet {
   totalPerpUPL: string;
   totalInitialMargin: string;
   accountIMRate: string;
+  totalMaintenanceMargin?: string;
+  totalMarginBalance?: string;
   coin: BybitCoin[];
 }
 
@@ -57,6 +59,7 @@ interface BybitPosition {
   leverage: string;
   liqPrice: string;
   positionIM?: string;
+  positionMM?: string;
   createdTime?: string;
   delta?: string;
   gamma?: string;
@@ -169,6 +172,11 @@ export class BybitConnector extends BaseConnector {
         });
       }
 
+      // Stock / ETF / commodity perps (GOOGLUSDT, SOXSUSDT, XAUUSDT) — the name alone reads as crypto
+      const linearOpen = [...linearUsdt.list, ...linearUsdc.list].some((p) => num(p.size) !== 0);
+      const symbolTypes = linearOpen
+        ? await this.sticky('Instrument types', warnings, () => this.linearSymbolTypes(), new Map<string, string>(), true)
+        : new Map<string, string>();
       for (const p of [...linearUsdt.list, ...linearUsdc.list]) {
         const size = num(p.size);
         if (size === 0) continue;
@@ -183,6 +191,8 @@ export class BybitConnector extends BaseConnector {
           leverage: num(p.leverage) || null,
           liquidationPrice: num(p.liqPrice) || null,
           margin: num(p.positionIM) || null,
+          maintMargin: num(p.positionMM) || null,
+          category: bybitCategory(p.symbol, symbolTypes.size ? symbolTypes.get(p.symbol) ?? '' : undefined),
           // Dated linear futures look like BTCUSDT-27DEC24 / BTC-27DEC24
           assetClass: /-\d{1,2}[A-Z]{3}\d{2}$/.test(p.symbol) ? 'crypto-future' : 'crypto-perp',
         });
@@ -271,6 +281,9 @@ export class BybitConnector extends BaseConnector {
         unrealizedPnl: upl,
         marginUsed: num(wallet.totalInitialMargin),
         marginRatio: wallet.accountIMRate ? num(wallet.accountIMRate) : null,
+        // Unified cross margin: accountMMRate = totalMaintenanceMargin ÷ totalMarginBalance (verified live 2026-11-28)
+        maintMargin: wallet.totalMaintenanceMargin != null ? num(wallet.totalMaintenanceMargin) : null,
+        marginBalance: wallet.totalMarginBalance != null ? num(wallet.totalMarginBalance) : null,
         positions,
         stables,
         cfd: tradfi && Math.abs(tradfiEquity) >= 0.01 ? [{

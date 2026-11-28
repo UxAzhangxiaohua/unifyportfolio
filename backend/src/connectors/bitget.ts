@@ -37,6 +37,9 @@ interface UtaAssets {
   usdtEquity: string;
   unrealisedPnl: string;
   imr: string;
+  /** Maintenance margin (USD) and the effective equity it is measured against (verified live 2026-11-28, empty account) */
+  mmr?: string;
+  effEquity?: string;
   mgnRatio: string;
   assets: Array<Record<string, string>> | null;
 }
@@ -289,6 +292,8 @@ export class BitgetConnector extends BaseConnector {
           leverage: num(p.leverage) || null,
           liquidationPrice: num(pick(p, 'liquidationPrice', 'liqPrice')) > 0 ? num(pick(p, 'liquidationPrice', 'liqPrice')) : null,
           margin: num(pick(p, 'imr', 'margin', 'marginSize', 'positionIM')) || null,
+          maintMargin: num(pick(p, 'mmr', 'keepMargin', 'positionMM')) || null,
+          category: guessCategory(p.symbol),
           assetClass: 'crypto-perp',
         });
       }
@@ -313,6 +318,8 @@ export class BitgetConnector extends BaseConnector {
       unrealizedPnl: upl,
       marginUsed: imr + cfd.marginUsed,
       marginRatio: equity > 0 ? imr / equity : null,
+      maintMargin: assets.mmr != null && assets.mmr !== '' ? num(assets.mmr) : null,
+      marginBalance: num(assets.effEquity) || equity || null,
       positions,
       stables,
       cfd: cfd.state ? [cfd.state] : undefined,
@@ -380,6 +387,7 @@ export class BitgetConnector extends BaseConnector {
             leverage: num(p.leverage) || null,
             liquidationPrice: num(p.liquidationPrice) > 0 ? num(p.liquidationPrice) : null,
             margin: num(p.marginSize) || null,
+            category: guessCategory(p.symbol),
             assetClass: 'crypto-perp',
           });
         }
