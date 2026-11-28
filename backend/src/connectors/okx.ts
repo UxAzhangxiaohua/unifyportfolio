@@ -10,6 +10,8 @@ interface OKXBalance {
   totalEq: string;
   adjEq: string;
   imr: string;
+  /** Maintenance margin requirement (USD), cross; mgnRatio = adjEq ÷ mmr */
+  mmr?: string;
   details: Array<{ ccy: string; eq: string; cashBal: string; upl: string; availEq: string }>;
 }
 interface OKXPosition {
@@ -26,6 +28,7 @@ interface OKXPosition {
   liqPx: string;
   notionalUsd: string;
   imr: string;
+  mmr?: string;
   margin: string;
   ccy: string;
   usdPx?: string;
@@ -126,6 +129,7 @@ export class OKXConnector extends BaseConnector {
           liquidationPrice: num(p.liqPx) || null,
           // cross: imr; isolated: margin (both in the margin coin)
           margin: (num(p.imr) || num(p.margin)) * coinPx || null,
+          maintMargin: num(p.mmr) * coinPx || null,
           assetClass: p.instType === 'SWAP' ? 'crypto-perp' : p.instType === 'FUTURES' ? 'crypto-future' : 'option',
         };
         if (p.instType === 'SWAP' && p.fundingFee != null && p.fundingFee !== '') base.fundingPnl = num(p.fundingFee) * coinPx;
@@ -150,6 +154,14 @@ export class OKXConnector extends BaseConnector {
         positions.push(base);
       }
 
+      // Stock / commodity swaps by instCategory (only fetched while contracts are open)
+      for (const instType of ['SWAP', 'FUTURES'] as const) {
+        const cls = instType === 'SWAP' ? 'crypto-perp' : 'crypto-future';
+        const open = positions.filter((p) => p.assetClass === cls);
+        if (!open.length) continue;
+        const cats = await this.sticky(`Instrument types ${instType}`, warnings, () => this.instCategories(instType), new Map<string, string>(), true);
+        for (const p of open) p.category = okxCategory(p.symbol, cats.get(p.symbol));
+      }
       const swaps = positions.filter((p) => p.assetClass === 'crypto-perp');
       if (swaps.length) {
         const quotes = await this.sticky('Funding rates', warnings, () => okxFundingQuotes(swaps.map((p) => p.symbol)), new Map<string, FundingQuote>(), true);
@@ -172,6 +184,9 @@ export class OKXConnector extends BaseConnector {
         unrealizedPnl: upl,
         marginUsed,
         marginRatio: adjEq > 0 ? marginUsed / adjEq : null,
+        // Cross: liquidation when adjEq ≤ mmr (OKX mgnRatio = adjEq ÷ mmr ≤ 100 %)
+        maintMargin: acct?.mmr != null && acct.mmr !== '' ? num(acct.mmr) : null,
+        marginBalance: acct ? adjEq : null,
         positions,
         stables,
         fetchedAt: new Date().toISOString(),

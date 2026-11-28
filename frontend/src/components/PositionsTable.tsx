@@ -5,7 +5,7 @@ import { fmtCompact, fmtPct, fmtPrice, fmtQty, fmtSigned, fmtUSD, pnlClass } fro
 import { exposureOf, fmtLev, isPerpLike, sumExposure, tradingEquity, type Exposure } from '../lib/exposure';
 import { CardHeader, EmptyState, ExchangeTag, Segmented, SideBadge } from './ui';
 import { tr } from '../lib/i18n';
-import { liqDistance } from '../lib/risk';
+import { effLiq, liqTone } from '../lib/risk';
 
 type Row = Position & { accountLabel: string; exchange: ExchangeType; accountId: string };
 type XRow = Row & { x: Exposure };
@@ -71,12 +71,16 @@ function MarginCell({ x }: { x: Pick<Exposure, 'margin' | 'marginEstimated'> }) 
 }
 
 function LiqCell({ p }: { p: Position }) {
-  const dist = liqDistance(p);
+  const dist = effLiq(p);
+  const capped = p.liq && dist != null && (p.liq.venueDistance == null || dist < p.liq.venueDistance - 0.05);
+  const title = p.liq ? tr(
+    `标的距强平 ${dist?.toFixed(1) ?? '—'}%（交易所强平价距离 ${p.liq.venueDistance?.toFixed(1) ?? '—'}%${capped ? '，按同向缓冲/ETF 倍数折算' : ''}）· 报警线 ${p.liq.levels.join(' / ')}%（${p.liq.tierClass}）`,
+    `Underlying move to liquidation ${dist?.toFixed(1) ?? '—'}% (venue liq price ${p.liq.venueDistance?.toFixed(1) ?? '—'}% away${capped ? '; capped by the cross buffer / ETF factor' : ''}) · alert lines ${p.liq.levels.join(' / ')}% (${p.liq.tierClass})`) : undefined;
   return (
-    <>
+    <div title={title}>
       <div className="num text-text-secondary">{p.liquidationPrice ? fmtPrice(p.liquidationPrice) : '—'}</div>
-      {dist != null && <div className={`num text-[11px] ${dist < 10 ? 'text-loss' : dist < 25 ? 'text-delayed' : 'text-text-muted'}`}>{dist.toFixed(1)}%</div>}
-    </>
+      {dist != null && <div className={`num text-[11px] ${liqTone(dist, p.liq?.tier, true)}`}>{capped && '≤'}{dist.toFixed(1)}%</div>}
+    </div>
   );
 }
 
@@ -159,7 +163,7 @@ export function PositionsTable({ accounts }: { accounts: AccountSnapshot[] }) {
       default: return dir * (a.gross - b.gross);
     }
   };
-  const key = (p: XRow) => ({ sym: p.x.base, pnl: p.unrealizedPnl, gross: p.x.exposure, liq: liqDistance(p) });
+  const key = (p: XRow) => ({ sym: p.x.base, pnl: p.unrealizedPnl, gross: p.x.exposure, liq: effLiq(p) });
 
   // Accounts in scope: those holding perps (for leverage), within the exchange filter
   const scoped = accounts.filter((a) => (ex === 'all' || a.exchange === ex) && rows.some((r) => r.accountId === a.accountId));
@@ -333,8 +337,9 @@ function SymbolView({ rows, accounts, equity, open, toggle, Th, cmp }: {
     const avg = sameSide && qty > 0 ? legs.reduce((v, p) => v + p.avgPrice * p.quantity, 0) / qty : null;
     const mark = legs[0].currentPrice;
     const etf = legs[0].x.etf;
-    const minLiq = legs.map(liqDistance).filter((d): d is number => d != null);
-    return { base, legs, s, signedQty, sameSide, avg, mark, etf, liq: minLiq.length ? Math.min(...minLiq) : null };
+    const minLiq = legs.map(effLiq).filter((d): d is number => d != null);
+    const tiers = legs.map((l) => l.liq?.tier).filter((t): t is number => t != null);
+    return { base, legs, s, signedQty, sameSide, avg, mark, etf, liq: minLiq.length ? Math.min(...minLiq) : null, liqTier: tiers.length ? Math.max(...tiers) : null };
   }).sort((a, b) => cmp({ sym: a.base, pnl: a.s.upl, gross: a.s.gross, liq: a.liq }, { sym: b.base, pnl: b.s.upl, gross: b.s.gross, liq: b.liq }));
   const eqOf = (id: string) => { const a = accounts.find((x) => x.accountId === id); return a ? tradingEquity(a) : 0; };
 
@@ -393,7 +398,7 @@ function SymbolView({ rows, accounts, equity, open, toggle, Th, cmp }: {
                 <td className="r num">{equity > 0 ? fmtLev(Math.abs(g.s.net) / equity) : '—'}</td>
                 <td className="r"><PnlCell p={{ unrealizedPnl: g.s.upl }} /></td>
                 <td className="r">{g.legs.length > 1 ? <FundingSumCell f={sumFunding(g.legs)} /> : <FundingCell p={g.legs[0]} />}</td>
-                <td className={`r num ${g.liq == null ? 'text-text-muted' : g.liq < 10 ? 'text-loss' : g.liq < 25 ? 'text-delayed' : 'text-text-muted'}`}>{g.liq != null ? `${g.liq.toFixed(1)}%` : '—'}</td>
+                <td className={`r num ${liqTone(g.liq, g.liqTier, true)}`}>{g.liq != null ? `${g.liq.toFixed(1)}%` : '—'}</td>
               </tr>
               {multi && isOpen && g.legs.map((p, i) => {
                 const eq = eqOf(p.accountId);

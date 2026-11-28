@@ -111,10 +111,18 @@ export interface AccountConfig {
 }
 
 export interface AlertsConfig {
-  /** Discord webhook URL for CFD margin-level alerts */
+  /** Discord webhook URL for CFD margin-level and liquidation alerts */
   discordWebhook?: string;
   /** Margin-level thresholds in %, default [150, 100, 80] */
   marginLevels?: number[];
+  /**
+   * Liquidation-distance tier lines (% adverse move of the underlying, descending: warn / danger / critical) per class.
+   * Keys: btc, major (ETH SOL BNB XRP), alt, stock (stocks, ETFs, indices), xau (gold, commodities, FX);
+   * any other key is a base symbol override, e.g. "HYPE": [15, 10, 6]. Missing keys keep the defaults.
+   */
+  liqLevels?: Record<string, number[]>;
+  /** Account MMR tier lines in % (ascending), default [50, 70, 85] */
+  mmrLevels?: number[];
 }
 
 /**
@@ -182,6 +190,29 @@ export interface Position {
   assetClass: AssetClass;
   /** Present when assetClass === 'option' */
   option?: OptionDetails;
+  /** Perps / futures: instrument category from venue metadata (else a name guess) — picks the liquidation alert tiers */
+  category?: TradeCategory;
+  /** Perps / futures: maintenance margin of this position (USD), when the venue reports it */
+  maintMargin?: number | null;
+  /** Set by liquidation.ts — see LiqRisk */
+  liq?: LiqRisk;
+}
+
+/**
+ * Liquidation risk of one perp / future (liquidation.ts). Distances are adverse moves in %, measured
+ * on the underlying (a 3x leveraged-ETF perp moves 3 % per 1 % of its index).
+ */
+export interface LiqRisk {
+  /** Venue liquidation price vs mark, % of mark (null = venue gives none / unreachable) */
+  venueDistance: number | null;
+  /** Adverse move of the underlying that liquidates: min(venue distance, account buffer) ÷ ETF factor */
+  distance: number | null;
+  /** 0 = safe, 1 warn, 2 danger, 3 critical */
+  tier: number;
+  /** Tier lines in % (descending), e.g. [15, 10, 6] */
+  levels: number[];
+  /** Tier class the levels come from: btc / major / alt / stock / xau (or a symbol override) */
+  tierClass: string;
 }
 
 /** CFD / margin account metrics (Bitget CFD, Bybit TradFi, MT5). Monetary values in USD. */
@@ -235,6 +266,25 @@ export interface AccountSnapshot {
   warnings?: string[];
   /** Present for CFD / margin-broker accounts (one per CFD sub-account) */
   cfd?: CfdAccountState[];
+  /** Cross-margin maintenance margin (USD) and the margin balance it is measured against (equity incl. uPnL, excl. CFD / earn / funding) */
+  maintMargin?: number | null;
+  marginBalance?: number | null;
+  /** Set by liquidation.ts: maintMargin ÷ marginBalance (1 = liquidation) and the account-level buffers */
+  risk?: AccountLiqRisk;
+}
+
+export interface AccountLiqRisk {
+  /** Maintenance margin rate, fraction (0.024 = 2.4 %; liquidation at 1) */
+  mmr: number | null;
+  /** 0 = safe … 3 = critical, against alerts.mmrLevels */
+  mmrTier: number;
+  mmrLevels: number[];
+  /**
+   * % move of every cross position on one side (long-equivalent or short) against it at once, other side flat,
+   * that takes the margin balance down to the maintenance margin: (marginBalance − MM) ÷ Σ_side |notional × ETF factor|,
+   * the smaller of the two sides
+   */
+  buffer: number | null;
 }
 
 /**

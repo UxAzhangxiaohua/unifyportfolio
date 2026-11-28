@@ -22,7 +22,8 @@ interface FuturesAccount {
   totalMarginBalance: string;
   availableBalance: string;
   assets: Array<{ asset: string; walletBalance: string }>;
-  positions?: Array<{ symbol: string; positionSide: string; initialMargin: string }>;
+  totalMaintMargin?: string;
+  positions?: Array<{ symbol: string; positionSide: string; initialMargin: string; maintMargin?: string }>;
 }
 interface PositionRisk {
   symbol: string;
@@ -104,7 +105,15 @@ export class BinanceConnector extends BaseConnector {
 
       // Per-position initial margin lives in the account endpoint (keyed by symbol; summed over hedge sides)
       const imBySymbol = new Map<string, number>();
-      for (const fp of futures?.positions ?? []) imBySymbol.set(fp.symbol, (imBySymbol.get(fp.symbol) ?? 0) + num(fp.initialMargin));
+      const mmBySymbol = new Map<string, number>();
+      for (const fp of futures?.positions ?? []) {
+        imBySymbol.set(fp.symbol, (imBySymbol.get(fp.symbol) ?? 0) + num(fp.initialMargin));
+        mmBySymbol.set(fp.symbol, (mmBySymbol.get(fp.symbol) ?? 0) + num(fp.maintMargin));
+      }
+      // Stock / commodity perps (TSLAUSDT, XAUUSDT) by underlyingType; only fetched while perps are open
+      const meta = risk.some((p) => num(p.positionAmt) !== 0)
+        ? await this.sticky('Instrument types', warnings, () => this.futuresMeta(), new Map<string, { underlyingType: string; sub: string[] }>(), true)
+        : new Map<string, { underlyingType: string; sub: string[] }>();
 
       const positions: Position[] = [];
       for (const p of risk) {
@@ -121,6 +130,8 @@ export class BinanceConnector extends BaseConnector {
           leverage: num(p.leverage) || null,
           liquidationPrice: num(p.liquidationPrice) || null,
           margin: imBySymbol.get(p.symbol) || null,
+          maintMargin: mmBySymbol.get(p.symbol) || null,
+          category: binanceCategory(p.symbol, meta.get(p.symbol)),
           assetClass: 'crypto-perp',
         });
       }
@@ -198,6 +209,9 @@ export class BinanceConnector extends BaseConnector {
         unrealizedPnl: futuresUpl + optionsUpl,
         marginUsed,
         marginRatio: marginBalance > 0 ? marginUsed / marginBalance : null,
+        // USDⓈ-M cross: Binance's "margin ratio" = totalMaintMargin ÷ totalMarginBalance (liquidation at 100 %)
+        maintMargin: futures?.totalMaintMargin != null ? num(futures.totalMaintMargin) : null,
+        marginBalance: futures ? marginBalance : null,
         positions,
         stables,
         fetchedAt: new Date().toISOString(),

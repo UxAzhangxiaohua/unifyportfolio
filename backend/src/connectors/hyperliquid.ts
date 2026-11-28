@@ -28,6 +28,9 @@ interface HLAssetPosition {
 
 interface HLClearinghouseState {
   marginSummary: HLMarginSummary;
+  crossMarginSummary?: HLMarginSummary;
+  /** Liquidation when the cross account value falls below this */
+  crossMaintenanceMarginUsed?: string;
   assetPositions: HLAssetPosition[];
 }
 
@@ -91,6 +94,7 @@ export class HyperliquidConnector extends BaseConnector {
           margin: num(p.marginUsed) || null,
           // HL reports funding paid as positive; we use + received / − paid
           fundingPnl: p.cumFunding ? -num(p.cumFunding.sinceOpen) : null,
+          category: hlCategory(p.coin),
           assetClass: 'crypto-perp',
         });
       }
@@ -135,6 +139,10 @@ export class HyperliquidConnector extends BaseConnector {
         unrealizedPnl: perpUpl,
         marginUsed,
         marginRatio: tradingEquity > 0 ? marginUsed / tradingEquity : null,
+        // Cross: liquidation when the cross account value < crossMaintenanceMarginUsed. Unified accounts back
+        // perps with spot USDC, so measure against the trading equity there
+        maintMargin: perpState.crossMaintenanceMarginUsed != null ? num(perpState.crossMaintenanceMarginUsed) : null,
+        marginBalance: unified ? tradingEquity : perpState.crossMarginSummary ? num(perpState.crossMarginSummary.accountValue) : null,
         positions,
         stables,
         fetchedAt: new Date().toISOString(),
