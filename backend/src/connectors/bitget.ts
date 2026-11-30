@@ -52,6 +52,13 @@ const pick = (o: Record<string, string>, ...keys: string[]) => {
   return '';
 };
 
+/** CFD ledger row — /api/v3/cfd/account/financial-records (numbers as strings, ts in ms) */
+interface CfdRecord {
+  id: string; orderId: string; symbol: string; side: string; qty: string;
+  openPrice: string; closePrice: string; cashFlow: string; fee: string; swap: string; ts: string;
+}
+const round2 = (x: number) => Math.round(x * 100) / 100;
+
 /** CFD (TradFi) account — /api/v3/cfd/account/fund-detail, works for classic and unified accounts */
 interface CfdFundDetail {
   balance: string; equity: string; pnl: string; marginUsed: string; marginFree: string; currency: string;
@@ -91,6 +98,7 @@ export class BitgetConnector extends BaseConnector {
   /** null = not yet detected */
   private unified: boolean | null = null;
   private loggedClosedRow = false;
+  private cfdTradesError = '';
 
   /**
    * Closed positions: classic /api/v2/mix/position/history-position (productType), unified
@@ -155,6 +163,74 @@ export class BitgetConnector extends BaseConnector {
           category: guessCategory(symbol),
         }));
       }
+    }
+    out.push(...(await this.fetchCfdTrades(sinceMs)));
+    return out;
+  }
+
+  /**
+   * CFD (TradFi) closes from /api/v3/cfd/account/financial-records (the MT5 login behind this
+   * account is unreachable from the server, so the venue ledger is the only source). Rows:
+   * close = symbol + closePrice > 0 (side = the closing order's side, cashFlow = gross PnL, swap);
+   * open = closePrice 0 (carries the fee); symbol '' = transfers. A close is matched to the latest
+   * earlier open of the same symbol + openPrice with the opposite side; its fee is pro-rated by
+   * qty. Net = cashFlow + swap + open fee (matches the app). Ids `mt5-bitget:cfd:<recordId>` and
+   * exchange 'mt5' continue the trades imported by hand on 2026-11-25.
+   * Opens are read 30 d before `sinceMs` (window ≤ 90 d) so a position's fee and entry time are found.
+   */
+  private async fetchCfdTrades(sinceMs: number): Promise<ClosedTrade[]> {
+    const now = Date.now();
+    const start = Math.max(now - 89 * 86_400_000, Math.min(sinceMs, now) - 30 * 86_400_000);
+    const rows: CfdRecord[] = [];
+    try {
+      let cursor = '';
+      for (let page = 0; page < 40; page++) {
+        const r = await this.signedGet<{ list?: CfdRecord[] | null; cursor?: string | null } | CfdRecord[] | null>(
+          '/api/v3/cfd/account/financial-records',
+          { startTime: String(start), endTime: String(now), limit: '50', ...(cursor ? { cursor } : {}) });
+        const list = (Array.isArray(r) ? r : r?.list) ?? [];
+        rows.push(...list);
+        const next = Array.isArray(r) ? '' : String(r?.cursor ?? '');
+        if (list.length < 50 || !next || next === cursor) break;
+        cursor = next;
+        await new Promise((res) => setTimeout(res, 1_200)); // tight rate limit on this endpoint
+      }
+      this.cfdTradesError = '';
+    } catch (err) {
+      // Accounts without TradFi fail here every time: log each distinct error once
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg !== this.cfdTradesError) console.warn(`[bitget] ${this.account.id}: CFD trades unavailable: ${msg.substring(0, 200)}`);
+      this.cfdTradesError = msg;
+      return [];
+    }
+
+    const opens = rows.filter((r) => r.symbol && num(r.closePrice) === 0 && num(r.qty) > 0);
+    const out: ClosedTrade[] = [];
+    for (const c of rows) {
+      const exitTime = num(c.ts);
+      if (!c.symbol || !(num(c.closePrice) > 0) || !(num(c.qty) > 0) || exitTime < sinceMs) continue;
+      const qty = num(c.qty);
+      const openSide = c.side === 'buy' ? 'sell' : 'buy';
+      const open = opens
+        .filter((o) => o.symbol === c.symbol && o.side === openSide && num(o.openPrice) === num(c.openPrice) && num(o.ts) <= exitTime)
+        .sort((a, b) => num(b.ts) - num(a.ts))[0];
+      const openFee = open ? num(open.fee) * Math.min(1, qty / num(open.qty)) : 0;
+      // Bitget fees are negative (a cost); swap may be either sign
+      const fees = round2(openFee + num(c.fee) + num(c.swap));
+      const t = this.trade({
+        id: `cfd:${c.id}`,
+        symbol: c.symbol,
+        side: c.side === 'buy' ? 'short' : 'long',
+        entryPrice: num(c.openPrice),
+        exitPrice: num(c.closePrice),
+        quantity: qty,
+        pnl: round2(num(c.cashFlow) + fees),
+        fees,
+        entryTime: open ? num(open.ts) : null,
+        exitTime,
+        category: guessCategory(c.symbol),
+      });
+      out.push({ ...t, id: `mt5-bitget:cfd:${c.id}`, exchange: 'mt5' });
     }
     return out;
   }
