@@ -6,6 +6,9 @@ import { guessCategory } from '../categories.js';
 const SPOT_BASE = 'https://api.binance.com';
 const FUTURES_BASE = 'https://fapi.binance.com';
 const OPTIONS_BASE = 'https://eapi.binance.com';
+/** Portfolio Margin ("unified account"): USDⓈ-M lives under /papi/v1/um/*, and /fapi rejects the key */
+const PM_BASE = 'https://papi.binance.com';
+const PM_CHECK_MS = 10 * 60_000;
 
 const STABLES = ['USDT', 'USDC'] as const;
 type Stable = (typeof STABLES)[number];
@@ -23,6 +26,17 @@ interface FuturesAccount {
   availableBalance: string;
   assets: Array<{ asset: string; walletBalance: string }>;
   totalMaintMargin?: string;
+  positions?: Array<{ symbol: string; positionSide: string; initialMargin: string; maintMargin?: string }>;
+}
+interface PmAccount {
+  accountEquity: string; actualEquity: string; accountInitialMargin: string; accountMaintMargin: string;
+  totalAvailableBalance: string; uniMMR: string;
+}
+interface PmBalance {
+  asset: string; totalWalletBalance: string; crossMarginBorrowed: string; crossMarginInterest: string;
+  umUnrealizedPNL: string; cmUnrealizedPNL: string;
+}
+interface PmUmAccount {
   positions?: Array<{ symbol: string; positionSide: string; initialMargin: string; maintMargin?: string }>;
 }
 interface PositionRisk {
@@ -81,12 +95,15 @@ export class BinanceConnector extends BaseConnector {
       // Spot account is the "is the key valid" check — if it fails, the whole account fails.
       const spot = await this.signed<SpotAccount>(SPOT_BASE, '/api/v3/account', { omitZeroBalances: 'true' });
 
+      const pm = await this.isPortfolioMargin();
       const [funding, flexible, locked, futures, risk, options, optionAcct] = await Promise.all([
         this.sticky('Funding', warnings, () => this.signed<FundingAsset[]>(SPOT_BASE, '/sapi/v1/asset/get-funding-asset', {}, 'POST'), []),
         this.sticky('Earn flexible', warnings, () => this.signed<EarnRows<FlexiblePos>>(SPOT_BASE, '/sapi/v1/simple-earn/flexible/position', { size: '100' }), { rows: [], total: 0 }),
         this.sticky('Earn locked', warnings, () => this.signed<EarnRows<LockedPos>>(SPOT_BASE, '/sapi/v1/simple-earn/locked/position', { size: '100' }), { rows: [], total: 0 }),
-        this.sticky('Futures', warnings, () => this.signed<FuturesAccount>(FUTURES_BASE, '/fapi/v3/account'), null),
-        this.sticky('Futures positions', warnings, () => this.signed<PositionRisk[]>(FUTURES_BASE, '/fapi/v2/positionRisk'), []),
+        this.sticky('Futures', warnings, () => (pm ? this.pmAccount() : this.signed<FuturesAccount>(FUTURES_BASE, '/fapi/v3/account')), null),
+        this.sticky('Futures positions', warnings, () => (pm
+          ? this.signed<PositionRisk[]>(PM_BASE, '/papi/v1/um/positionRisk')
+          : this.signed<PositionRisk[]>(FUTURES_BASE, '/fapi/v2/positionRisk')), []),
         this.sticky('Options', warnings, () => this.signed<OptionPosition[]>(OPTIONS_BASE, '/eapi/v1/position'), [], true),
         this.sticky('Options account', warnings, () => this.signed<OptionMarginAccount>(OPTIONS_BASE, '/eapi/v1/marginAccount'), null, true),
       ]);
@@ -100,7 +117,7 @@ export class BinanceConnector extends BaseConnector {
       for (const b of funding) add(b.asset, 'funding', num(b.free) + num(b.locked) + num(b.freeze), 'Funding wallet');
       for (const r of flexible.rows) add(r.asset, 'earn', num(r.totalAmount), 'Simple Earn Flexible');
       for (const r of locked.rows) add(r.asset, 'earn', num(r.amount), 'Simple Earn Locked');
-      for (const a of futures?.assets ?? []) add(a.asset, 'trading', num(a.walletBalance), 'USDⓈ-M Futures');
+      for (const a of futures?.assets ?? []) add(a.asset, 'trading', num(a.walletBalance), pm ? 'Portfolio Margin' : 'USDⓈ-M Futures');
       for (const a of optionAcct?.asset ?? []) add(a.asset, 'trading', num(a.equity) - num(a.unrealizedPNL), 'Options');
 
       // Per-position initial margin lives in the account endpoint (keyed by symbol; summed over hedge sides)
@@ -275,6 +292,51 @@ export class BinanceConnector extends BaseConnector {
    * last row's time (rows sharing that millisecond may not all have fit; `add` dedupes by id)
    */
   private optionsError = '';
+  private pm: { value: boolean; at: number } | null = null;
+
+  /**
+   * Portfolio Margin ("unified account") on? /sapi/v1/account/info isPortfolioMarginRetailEnabled,
+   * re-checked every 10 min; on failure keep the last answer (default: classic).
+   * Binance strips futures access from keys made before the switch — PM needs a key created after it.
+   */
+  private async isPortfolioMargin(): Promise<boolean> {
+    if (this.pm && Date.now() - this.pm.at < PM_CHECK_MS) return this.pm.value;
+    try {
+      const info = await this.signed<{ isPortfolioMarginRetailEnabled?: boolean }>(SPOT_BASE, '/sapi/v1/account/info');
+      const value = info.isPortfolioMarginRetailEnabled === true;
+      if (this.pm && this.pm.value !== value) console.log(`[binance] ${this.account.id}: portfolio margin ${value ? 'on' : 'off'}`);
+      this.pm = { value, at: Date.now() };
+    } catch (err) {
+      console.warn(`[binance] ${this.account.id}: account/info failed: ${err instanceof Error ? err.message.substring(0, 200) : err}`);
+      this.pm = { value: this.pm?.value ?? false, at: Date.now() };
+    }
+    return this.pm.value;
+  }
+
+  /**
+   * PM account mapped onto the classic FuturesAccount shape. Wallet per asset = cross margin + UM + CM
+   * minus borrowed + interest; margin figures are account-wide (uniMMR = equity ÷ maint margin).
+   */
+  private async pmAccount(): Promise<FuturesAccount> {
+    const [acct, bal, um] = await Promise.all([
+      this.signed<PmAccount>(PM_BASE, '/papi/v1/account'),
+      this.signed<PmBalance[]>(PM_BASE, '/papi/v1/balance'),
+      this.signed<PmUmAccount>(PM_BASE, '/papi/v1/um/account'),
+    ]);
+    const upl = bal.reduce((s, b) => s + num(b.umUnrealizedPNL) + num(b.cmUnrealizedPNL), 0);
+    return {
+      totalUnrealizedProfit: String(upl),
+      totalInitialMargin: acct.accountInitialMargin,
+      totalMarginBalance: acct.accountEquity,
+      availableBalance: acct.totalAvailableBalance,
+      totalMaintMargin: acct.accountMaintMargin,
+      assets: bal.map((b) => ({
+        asset: b.asset,
+        walletBalance: String(num(b.totalWalletBalance) - num(b.crossMarginBorrowed) - num(b.crossMarginInterest)),
+      })),
+      positions: um.positions ?? [],
+    };
+  }
 
   private async pageByTime<T extends { time: number }>(start: number, end: number, get: (start: number) => Promise<T[]>, add: (row: T) => void): Promise<void> {
     for (let page = 0; page < 50 && start <= end; page++) {
@@ -290,12 +352,17 @@ export class BinanceConnector extends BaseConnector {
     const out: ClosedTrade[] = [];
     const now = Date.now();
     const WEEK = 7 * 86_400_000;
+    // Portfolio Margin: same row shapes under /papi/v1/um/* (old keys lose /fapi access on the switch)
+    const pm = await this.isPortfolioMargin();
+    const [umBase, umIncome, umTrades] = pm
+      ? [PM_BASE, '/papi/v1/um/income', '/papi/v1/um/userTrades']
+      : [FUTURES_BASE, '/fapi/v1/income', '/fapi/v1/userTrades'];
 
     // 1. Where were closes? income history, paged by time
     const windows = new Map<string, Set<number>>(); // symbol → window starts
     let start = sinceMs;
     for (let page = 0; page < 20; page++) {
-      const rows = await this.signed<BinanceIncome[]>(FUTURES_BASE, '/fapi/v1/income', { incomeType: 'REALIZED_PNL', startTime: String(start), endTime: String(now), limit: '1000' });
+      const rows = await this.signed<BinanceIncome[]>(umBase, umIncome, { incomeType: 'REALIZED_PNL', startTime: String(start), endTime: String(now), limit: '1000' });
       for (const r of rows) {
         const w = sinceMs + Math.floor((r.time - sinceMs) / WEEK) * WEEK;
         if (!windows.has(r.symbol)) windows.set(r.symbol, new Set());
@@ -313,7 +380,7 @@ export class BinanceConnector extends BaseConnector {
         const seen = new Set<number>();
         for (const w of ws) {
           const end = Math.min(w + WEEK - 1, now);
-          await this.pageByTime(w, end, (s) => this.signed<BinanceUserTrade[]>(FUTURES_BASE, '/fapi/v1/userTrades', {
+          await this.pageByTime(w, end, (s) => this.signed<BinanceUserTrade[]>(umBase, umTrades, {
             symbol, startTime: String(s), endTime: String(end), limit: '1000',
           }), (f) => { if (!seen.has(f.id)) { seen.add(f.id); fills.push(f); } });
         }
