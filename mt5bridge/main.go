@@ -21,6 +21,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -155,10 +156,7 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 
-	client, err := mtapi.Dial(ctx, mtapi.Config{
-		Login: login, Password: in.Password, Server: in.Server, Host: in.Host,
-		Timeout: 15 * time.Second,
-	})
+	client, err := dialAny(ctx, login, in)
 	if err != nil {
 		fail("login: %v", err)
 	}
@@ -391,4 +389,52 @@ func main() {
 	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
 		fail("encode: %v", err)
 	}
+}
+
+// perPointTimeout bounds one access point's dial + auth + account / symbol load. mtapi tries a
+// server's points in order but under one shared deadline, so a point that black-holes the TCP
+// dial (seen on Exness: "dial … i/o timeout") ate the whole 40 s and the healthy points after it
+// were never tried. A normal login takes 2-5 s.
+const perPointTimeout = 10 * time.Second
+
+// dialAny resolves the server's access points itself and dials them one by one, each under its
+// own deadline, until one logs in. Rejected credentials are final (never retried on other points).
+// A pinned "host" in accounts.json skips resolution.
+func dialAny(ctx context.Context, login uint64, in input) (*mtapi.Client, error) {
+	hosts := []string{in.Host}
+	if in.Host == "" {
+		rctx, rcancel := context.WithTimeout(ctx, 12*time.Second)
+		ips, err := mtapi.FindServerIPs(rctx, in.Server, nil)
+		rcancel()
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("%w: no access points", mtapi.ErrServerNotFound)
+		}
+		hosts = ips
+	}
+	var errs []string
+	for _, h := range hosts {
+		if ctx.Err() != nil {
+			break
+		}
+		actx, acancel := context.WithTimeout(ctx, perPointTimeout)
+		c, err := mtapi.Dial(actx, mtapi.Config{
+			Login: login, Password: in.Password, Server: in.Server, Host: h,
+			Timeout: 8 * time.Second,
+		})
+		acancel()
+		if err == nil {
+			return c, nil
+		}
+		if errors.Is(err, mtapi.ErrAuth) {
+			return nil, err
+		}
+		errs = append(errs, err.Error())
+	}
+	if len(errs) == 0 {
+		return nil, fmt.Errorf("%w: %v", mtapi.ErrTimeout, ctx.Err())
+	}
+	return nil, fmt.Errorf("all %d access point(s) failed: %s", len(errs), strings.Join(errs, " | "))
 }

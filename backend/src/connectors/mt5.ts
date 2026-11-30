@@ -17,9 +17,14 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 // src/connectors or dist/connectors → <repo>/mt5bridge/bin/mt5snap
 const BIN = process.env.MT5SNAP_BIN || resolve(__dirname, '../../../mt5bridge/bin/mt5snap');
 const TIMEOUT_MS = 55_000;
-/** Deal history window: long on the first poll (back-fill + entry deals of open positions), then short */
+/**
+ * Deal history window: long on the first poll (back-fill + entry deals of open positions), then
+ * short — but always reaching back past the last successful deal query (minus a day of overlap),
+ * so an outage longer than the rolling window can't leave a permanent gap.
+ */
 const DEALS_FIRST_DAYS = 90;
 const DEALS_ROLLING_DAYS = 3;
+const DEALS_OVERLAP_S = 86_400;
 
 interface BridgePosition {
   ticket: number;
@@ -119,6 +124,8 @@ function publicError(msg: string): string {
 export class MT5Connector extends BaseConnector {
   private running: Promise<AccountSnapshot> | null = null;
   private dealsPrimed = false;
+  /** Start (unix s) of the last poll whose deal history query succeeded */
+  private dealsOkAt = 0;
 
   async fetch(): Promise<AccountSnapshot> {
     // A slow login must not stack up processes
@@ -128,14 +135,16 @@ export class MT5Connector extends BaseConnector {
 
   private async fetchOnce(): Promise<AccountSnapshot> {
     try {
-      const days = this.dealsPrimed ? DEALS_ROLLING_DAYS : DEALS_FIRST_DAYS;
-      const since = Math.floor(Date.now() / 1000) - days * 86_400;
+      const now = Math.floor(Date.now() / 1000);
+      const since = this.dealsPrimed
+        ? Math.max(now - DEALS_FIRST_DAYS * 86_400, Math.min(now - DEALS_ROLLING_DAYS * 86_400, this.dealsOkAt - DEALS_OVERLAP_S))
+        : now - DEALS_FIRST_DAYS * 86_400;
       const s = await runBridge(this.account.credentials as MT5Credentials, since);
       // Deposits / withdrawals for the equity backfill (complete from the first, deep query on)
       if (s.balanceOps && (this.dealsPrimed || s.deals)) backfillObserveBalanceOps(this.account.id, since * 1000, s.balanceOps);
       try {
         tradesObserveMt5(this.account.id, this.account.exchange, s.positions.map((p) => ({ ticket: p.ticket, side: p.side, openPrice: p.openPrice })), s.deals ?? null);
-        if (s.deals) this.dealsPrimed = true;
+        if (s.deals) { this.dealsPrimed = true; this.dealsOkAt = now; }
       } catch (e) {
         console.error(`[mt5] ${this.account.id}: trade tracking failed: ${e instanceof Error ? e.message : e}`);
       }
