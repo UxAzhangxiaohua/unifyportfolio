@@ -59,6 +59,44 @@ interface CfdRecord {
 }
 const round2 = (x: number) => Math.round(x * 100) / 100;
 
+/** Public CFD quotes (symbol → bid / ask), cached 15 s */
+function bitgetCfdQuotes(): Promise<Map<string, { bid: number; ask: number }>> {
+  return cachedPublic('bitget:cfd:tickers', 15_000, async () => {
+    const res = await fetch(`${BASE}/api/v3/cfd/market/tickers`);
+    const body = (await res.json()) as { code: string; msg: string; data: Array<{ symbol: string; bid1: string; ask1: string }> | null };
+    if (!res.ok || body.code !== '00000') throw new Error(`Bitget CFD tickers ${res.status} code ${body.code}: ${body.msg}`);
+    return new Map((body.data ?? []).map((t) => [t.symbol, { bid: num(t.bid1), ask: num(t.ask1) }]));
+  });
+}
+
+const CFD_SIZES = [1, 10, 100, 1_000, 5_000, 10_000, 100_000];
+/**
+ * USD notional of a CFD position (lots × contract size × price). Bitget publishes no contract specs:
+ * the size is backed out of the venue's own PnL (pnl = Δprice × lots × size, in USD for USD-quoted
+ * symbols) and snapped to the nearest standard size; with too small a move to tell, a default per
+ * asset (verified: XAUUSD 100, NAS100 1). Non-USD-quoted symbols use |pnl × price ÷ Δprice| (the
+ * PnL already carries the FX rate), else they are left at 0 (unknown).
+ */
+function cfdNotional(symbol: string, lots: number, open: number, mark: number, pnl: number, side: 'long' | 'short'): number {
+  if (!(lots > 0 && open > 0 && mark > 0)) return 0;
+  const core = symbol.split('.')[0].toUpperCase();
+  const move = (mark - open) * (side === 'long' ? 1 : -1);
+  const informative = Math.abs(mark - open) / open > 0.0005 && Math.abs(pnl) >= 0.05;
+  const isFx = /^[A-Z]{6}$/.test(core) && !/^(XAU|XAG|XPT|XPD)/.test(core);
+  if (core.startsWith('USD') && isFx) {
+    return lots * 100_000; // base currency is USD
+  }
+  if (!core.endsWith('USD') && /^[A-Z]{6}$/.test(core)) {
+    return informative ? Math.abs((pnl * mark) / (mark - open)) : 0;
+  }
+  let size = core.startsWith('XAU') ? 100 : core.startsWith('XAG') ? 5_000 : isFx ? 100_000 : 1;
+  if (informative && Math.sign(pnl) === Math.sign(move)) {
+    const est = pnl / (move * lots);
+    size = CFD_SIZES.reduce((best, c) => (Math.abs(Math.log(c / est)) < Math.abs(Math.log(best / est)) ? c : best), size);
+  }
+  return lots * size * mark;
+}
+
 /** CFD (TradFi) account — /api/v3/cfd/account/fund-detail, works for classic and unified accounts */
 interface CfdFundDetail {
   balance: string; equity: string; pnl: string; marginUsed: string; marginFree: string; currency: string;
@@ -270,6 +308,10 @@ export class BitgetConnector extends BaseConnector {
       this.sticky('CFD positions', warnings, () => this.signedGet<CfdPosition[] | { list?: CfdPosition[] }>('/api/v3/cfd/trade/current-positions'), [], true),
     ]);
     const rows = (Array.isArray(rawPositions) ? rawPositions : rawPositions?.list ?? []) as CfdPosition[];
+    // current-positions has no price: quote from the public CFD tickers (only while positions are open)
+    const quotes = rows.length
+      ? await this.sticky('CFD quotes', warnings, bitgetCfdQuotes, new Map<string, { bid: number; ask: number }>(), true)
+      : new Map<string, { bid: number; ask: number }>();
     const positions: Position[] = [];
     for (const p of rows) {
       const symbol = pick(p, 'symbol', 'instId', 'productCode');
@@ -279,16 +321,24 @@ export class BitgetConnector extends BaseConnector {
       }
       const size = num(pick(p, 'volume', 'size', 'total', 'qty', 'lots', 'amount'));
       if (size === 0) continue;
-      const mark = num(pick(p, 'currentPrice', 'markPrice', 'priceCurrent', 'price', 'closePrice'));
-      const side = pick(p, 'side', 'holdSide', 'posSide', 'direction', 'tradeSide').toLowerCase();
+      const sideRaw = pick(p, 'side', 'holdSide', 'posSide', 'direction', 'tradeSide').toLowerCase();
+      const side: 'long' | 'short' = sideRaw === 'short' || sideRaw === 'sell' || sideRaw === '1' ? 'short' : 'long';
+      const open = num(pick(p, 'openPrice', 'openPriceAvg', 'avgPrice', 'priceOpen', 'openAvgPrice'));
+      const upl = num(pick(p, 'profit', 'unrealizedPL', 'unrealizedPnl', 'unrealisedPnl', 'pnl', 'floatingPnl'));
+      // Closing price, as the platform values the position: a short closes at the ask, a long at the bid
+      const q = quotes.get(symbol);
+      const mark = num(pick(p, 'currentPrice', 'markPrice', 'priceCurrent', 'price', 'closePrice'))
+        || (q ? (side === 'short' ? q.ask : q.bid) : 0);
+      const notional = num(pick(p, 'positionValue', 'notional', 'marketValue'))
+        || cfdNotional(symbol, Math.abs(size), open, mark, upl, side);
       positions.push({
         symbol,
-        side: side === 'short' || side === 'sell' || side === '1' ? 'short' : 'long',
+        side,
         quantity: Math.abs(size),
-        avgPrice: num(pick(p, 'openPrice', 'openPriceAvg', 'avgPrice', 'priceOpen', 'openAvgPrice')),
+        avgPrice: open,
         currentPrice: mark,
-        unrealizedPnl: num(pick(p, 'profit', 'unrealizedPL', 'unrealizedPnl', 'unrealisedPnl', 'pnl', 'floatingPnl')),
-        marketValue: Math.abs(num(pick(p, 'positionValue', 'notional', 'marketValue')) || size * mark),
+        unrealizedPnl: upl,
+        marketValue: Math.abs(notional),
         leverage: num(pick(p, 'leverage')) || null,
         liquidationPrice: null,
         assetClass: 'cfd',

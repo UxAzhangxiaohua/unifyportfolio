@@ -237,7 +237,7 @@ function PosRow({ p, accounts, hasPlan, lead, onClick, child }: {
       <td className="r num">{fmtQty(p.quantity)}</td>
       <td className="r num text-text-secondary">{fmtPrice(p.avgPrice)}</td>
       <td className="r num">{child ? null : fmtPrice(p.currentPrice)}</td>
-      <td className={`r num font-medium ${pnlClass(p.unrealizedPnl)}`}>{p.currentPrice ? fmtSigned(p.unrealizedPnl) : '—'}</td>
+      <td className={`r num font-medium ${pnlClass(p.unrealizedPnl)}`}>{p.currentPrice || p.unrealizedPnl ? fmtSigned(p.unrealizedPnl) : '—'}</td>
       {hasPlan && <>
         <td className="r num text-text-secondary">{level(p.sl)}</td>
         <td className="r num text-text-secondary">{level(p.tp)}</td>
