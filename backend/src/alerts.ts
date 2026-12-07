@@ -12,6 +12,7 @@ const HYSTERESIS = 5;
 const DEFAULT_LEVELS = [150, 100, 80];
 
 let webhook: string | null = null;
+let liqAlertsOn = false;
 let levels: number[] = DEFAULT_LEVELS;
 const tiers = new Map<string, number>();
 
@@ -22,6 +23,8 @@ export function initAlerts(cfg: AlertsConfig | undefined): void {
   webhook = /^https:\/\/\S+$/.test(url) && !url.includes('YOUR_') ? url : null;
   if (url && !webhook) console.warn('[alerts] alerts.discordWebhook is not a usable URL (placeholder?) — ignored');
   initLiquidation(cfg);
+  // Off unless asked for: the user sizes margin as the max acceptable loss and exits by stop-loss
+  liqAlertsOn = cfg?.liquidationAlerts === true;
   levels = DEFAULT_LEVELS;
   if (Array.isArray(cfg?.marginLevels)) {
     // Accept numeric strings too ("150"); an unusable list falls back to the defaults
@@ -32,6 +35,7 @@ export function initAlerts(cfg: AlertsConfig | undefined): void {
   console.log(webhook
     ? `[alerts] Discord margin-level alerts on: < ${levels.join('% / < ')}%`
     : '[alerts] no alerts.discordWebhook configured — margin-level / liquidation alerts off');
+  if (webhook) console.log(`[alerts] liquidation / MMR alerts ${liqAlertsOn ? 'on' : 'off (alerts.liquidationAlerts)'}`);
 }
 
 const tierOf = (lvl: number | null) => (lvl == null ? 0 : levels.filter((t) => lvl < t).length);
@@ -133,7 +137,7 @@ function step(prev: number, raw: number, better: (line: number) => boolean, line
 }
 
 export function checkLiqAlerts(s: AccountSnapshot): void {
-  if (!webhook || s.error) return;
+  if (!webhook || !liqAlertsOn || s.error) return;
   const now = Date.now();
   // Transitions of this poll go out as one message (a crash moves every cross position at once)
   const out: Array<{ key: string; prev: number; tier: number; body: { content?: string; embeds: unknown[] } }> = [];

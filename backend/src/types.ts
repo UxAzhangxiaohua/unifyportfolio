@@ -121,6 +121,8 @@ export interface AlertsConfig {
    * any other key is a base symbol override, e.g. "HYPE": [15, 10, 6]. Missing keys keep the defaults.
    */
   liqLevels?: Record<string, number[]>;
+  /** Discord liquidation / MMR alerts (checkLiqAlerts). Default off — the page still shows the tiers */
+  liquidationAlerts?: boolean;
   /** Account MMR tier lines in % (ascending), default [50, 70, 85] */
   mmrLevels?: number[];
 }
