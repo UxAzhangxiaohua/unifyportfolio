@@ -53,6 +53,29 @@ export async function historyDbOpen(): Promise<boolean> {
         k TEXT PRIMARY KEY,
         v TEXT NOT NULL
       );
+      -- Stablecoin earn (earn.ts): interest payments, product list state, change events, daily principal
+      CREATE TABLE IF NOT EXISTS earn_interest (
+        id      TEXT PRIMARY KEY,      -- accountId + venue record id
+        account TEXT NOT NULL,
+        day     TEXT NOT NULL,         -- accrual day, UTC YYYY-MM-DD
+        data    TEXT NOT NULL          -- JSON EarnInterest
+      );
+      CREATE INDEX IF NOT EXISTS earn_interest_day ON earn_interest (day);
+      CREATE TABLE IF NOT EXISTS earn_products (
+        key  TEXT PRIMARY KEY,         -- exchange:productId
+        data TEXT NOT NULL             -- JSON product state
+      );
+      CREATE TABLE IF NOT EXISTS earn_events (
+        id   INTEGER PRIMARY KEY AUTOINCREMENT,
+        t    INTEGER NOT NULL,         -- unix ms
+        data TEXT NOT NULL             -- JSON EarnEvent (without id)
+      );
+      CREATE TABLE IF NOT EXISTS earn_balance (
+        day     TEXT NOT NULL,
+        account TEXT NOT NULL,
+        amount  REAL NOT NULL,
+        PRIMARY KEY (day, account)
+      );
       -- Former TP/SL plan store (feature removed)
       DROP TABLE IF EXISTS trade_plans;
     `);
@@ -144,6 +167,23 @@ export function metaGet(k: string): string | null {
 export function metaSet(k: string, v: string): void {
   try { db?.prepare('INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)').run(k, v); } catch (err) {
     console.error(`[db] meta set failed: ${err instanceof Error ? err.message : err}`);
+  }
+}
+
+/** Generic helpers for small tables (earn.ts); no-ops / empty while persistence is off */
+export function dbAll<T>(sql: string, ...args: Array<string | number | null>): T[] {
+  if (!db) return [];
+  try { return db.prepare(sql).all(...args) as T[]; } catch (err) {
+    console.error(`[db] query failed: ${err instanceof Error ? err.message : err}`);
+    return [];
+  }
+}
+
+export function dbRun(sql: string, ...args: Array<string | number | null>): number | null {
+  if (!db) return null;
+  try { return Number(db.prepare(sql).run(...args).lastInsertRowid); } catch (err) {
+    console.error(`[db] write failed: ${err instanceof Error ? err.message : err}`);
+    return null;
   }
 }
 

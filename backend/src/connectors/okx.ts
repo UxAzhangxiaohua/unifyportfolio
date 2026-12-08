@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
-import { applyFunding, BaseConnector, cachedPublic, lower, num, parseOptionSymbol, stableCoin, type FundingQuote } from './base.js';
-import type { AccountConfig, AccountSnapshot, ClosedTrade, FundFlow, OKXCredentials, Position, StableBalance, TradeCategory } from '../types.js';
+import { accrualDay, applyFunding, BaseConnector, cachedPublic, isEarnStable, lower, num, parseOptionSymbol, stableCoin, type FundingQuote } from './base.js';
+import type { AccountConfig, AccountSnapshot, ClosedTrade, EarnHolding, EarnInterest, EarnProduct, FundFlow, OKXCredentials, Position, StableBalance, TradeCategory } from '../types.js';
 import { guessCategory } from '../categories.js';
 
 const BASE_URL = 'https://www.okx.com';
@@ -41,7 +41,13 @@ interface OKXPosition {
 }
 interface OKXFunding { ccy: string; bal: string }
 interface OKXSavings { ccy: string; amt: string }
-interface OKXStakingOrder { ccy: string; investData: Array<{ ccy: string; amt: string }> }
+interface OKXStakingOrder { ccy: string; investData: Array<{ ccy: string; amt: string }>; productId?: string; apy?: string; term?: string; protocol?: string }
+interface OKXLending { ccy: string; amt: string; earnings: string; rate: string; ts: string }
+interface OKXRateSummary { ccy: string; avgRate: string; estRate: string; preRate: string }
+interface OKXStakingOffer {
+  ccy: string; productId: string; protocol: string; protocolType: string; term: string; apy: string; state: string;
+  projectDisplayName?: string; investData?: Array<{ ccy: string; minAmt: string; maxAmt: string }>;
+}
 
 interface OKXWithdrawal { wdId: string; ccy: string; chain: string; amt: string; fee: string; to: string; txId: string; ts: string; state: string }
 interface OKXDeposit { depId: string; ccy: string; chain: string; amt: string; to: string; txId: string; ts: string; state: string }
@@ -198,6 +204,87 @@ export class OKXConnector extends BaseConnector {
       console.error(`[okx] ${this.account.id}: ${msg}`);
       return this.makeErrorSnapshot(msg);
     }
+  }
+
+  /** Simple Earn lending history: one row per coin per hour with that hour's earnings (OKX keeps ~1 month) */
+  async fetchEarnInterest(sinceMs: number, untilMs: number): Promise<EarnInterest[]> {
+    const out: EarnInterest[] = [];
+    let after: number | null = untilMs + 1;
+    for (let page = 0; page < 80; page++) {
+      const rows: OKXLending[] = await this.signedGet<OKXLending[]>(`/api/v5/finance/savings/lending-history?limit=100${after != null ? `&after=${after}` : ''}`);
+      for (const r of rows) {
+        const t = num(r.ts);
+        if (t < sinceMs || t > untilMs || !isEarnStable(r.ccy) || num(r.earnings) === 0) continue;
+        out.push(this.earnRecord({
+          id: `lend:${r.ccy}:${r.ts}`, asset: r.ccy.toUpperCase(), amount: num(r.earnings), time: t, day: accrualDay(t, 0.5),
+          productId: `savings:${r.ccy.toUpperCase()}`, kind: 'interest',
+        }));
+      }
+      if (rows.length < 100) break;
+      const oldest = Math.min(...rows.map((r) => num(r.ts)));
+      if (!(oldest > sinceMs) || oldest === after) break;
+      after = oldest;
+    }
+    return out;
+  }
+
+  async fetchEarn(): Promise<{ holdings: EarnHolding[]; products: EarnProduct[] }> {
+    const [summary, offers, savings, staking, recent] = await Promise.all([
+      cachedPublic('okx:lending-rate-summary', 60_000, async () => {
+        const res = await fetch(`${BASE_URL}/api/v5/finance/savings/lending-rate-summary`, { signal: AbortSignal.timeout(15_000) });
+        const body = (await res.json()) as { code: string; msg: string; data: OKXRateSummary[] };
+        if (body.code !== '0') throw new Error(`lending-rate-summary: ${body.msg}`);
+        return body.data;
+      }),
+      this.signedGet<OKXStakingOffer[]>('/api/v5/finance/staking-defi/offers').catch(() => [] as OKXStakingOffer[]),
+      this.signedGet<OKXSavings[]>('/api/v5/finance/savings/balance'),
+      this.signedGet<OKXStakingOrder[]>('/api/v5/finance/staking-defi/orders-active').catch(() => [] as OKXStakingOrder[]),
+      this.signedGet<OKXLending[]>('/api/v5/finance/savings/lending-history?limit=20').catch(() => [] as OKXLending[]),
+    ]);
+    const products: EarnProduct[] = [];
+    for (const r of summary) {
+      if (!isEarnStable(r.ccy)) continue;
+      const ccy = r.ccy.toUpperCase();
+      products.push({
+        key: `okx:savings:${ccy}`, exchange: 'okx', productId: `savings:${ccy}`, asset: ccy, type: 'flexible', name: 'Simple Earn',
+        apr: num(r.estRate) || num(r.avgRate) || null, aprFloating: true, tiers: [], tiersAdditive: true,
+        termDays: null, available: true, status: 'live',
+      });
+    }
+    for (const o of offers) {
+      if (!isEarnStable(o.ccy)) continue;
+      const inv = o.investData?.find((i) => i.ccy === o.ccy) ?? o.investData?.[0];
+      products.push({
+        key: `okx:${o.productId}`, exchange: 'okx', productId: o.productId, asset: o.ccy.toUpperCase(),
+        type: 'onchain', name: o.projectDisplayName || o.protocol,
+        apr: num(o.apy), aprFloating: true, tiers: [], tiersAdditive: true,
+        termDays: num(o.term) || null, available: o.state === 'purchasable', status: o.state,
+        minAmount: num(inv?.minAmt) || null, quotaLeft: num(inv?.maxAmt) > 0 ? num(inv?.maxAmt) : null,
+      });
+    }
+    // The rate actually earned: the newest lending-history row per coin
+    const lastRate = new Map<string, number>();
+    for (const r of [...recent].sort((a, b) => num(b.ts) - num(a.ts))) if (!lastRate.has(r.ccy)) lastRate.set(r.ccy, num(r.rate));
+    const holdings: EarnHolding[] = [];
+    for (const s of savings) {
+      if (!isEarnStable(s.ccy) || num(s.amt) < 0.01) continue;
+      const ccy = s.ccy.toUpperCase();
+      holdings.push(this.earnHolding({
+        productId: `savings:${ccy}`, asset: ccy, type: 'flexible', amount: num(s.amt),
+        baseApr: lastRate.get(s.ccy) ?? products.find((p) => p.productId === `savings:${ccy}`)?.apr ?? null,
+        tiers: [], tiersAdditive: true, cumulative: (s as OKXSavings & { earnings?: string }).earnings != null ? num((s as OKXSavings & { earnings?: string }).earnings) : null,
+      }));
+    }
+    for (const o of staking) {
+      for (const i of o.investData ?? []) {
+        if (!isEarnStable(i.ccy) || num(i.amt) < 0.01) continue;
+        holdings.push(this.earnHolding({
+          productId: o.productId ?? i.ccy, asset: i.ccy.toUpperCase(), type: 'onchain', amount: num(i.amt),
+          baseApr: o.apy != null ? num(o.apy) : null, tiers: [], tiersAdditive: true,
+        }));
+      }
+    }
+    return { holdings, products };
   }
 
   /**

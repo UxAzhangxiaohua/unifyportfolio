@@ -1,4 +1,4 @@
-import type { AccountConfig, AccountSnapshot, ClosedTrade, FundFlow, Position, TradeCategory } from '../types.js';
+import type { AccountConfig, AccountSnapshot, ClosedTrade, EarnHolding, EarnInterest, EarnProduct, EarnTier, FundFlow, Position, TradeCategory } from '../types.js';
 
 /** Warning text marking data served from sticky()'s cache (scheduler.ts checks for it) */
 export const STALE_MARKER = ': using data from ';
@@ -33,6 +33,31 @@ export abstract class BaseConnector {
    */
   async fetchClosedTrades(_sinceMs: number): Promise<ClosedTrade[] | null> {
     return null;
+  }
+
+  /**
+   * Stablecoin earn interest / reward payments in [sinceMs, untilMs] (null = venue not supported).
+   * Ids must be stable across calls (records are upserted). Polled hourly by earn.ts.
+   */
+  async fetchEarnInterest(_sinceMs: number, _untilMs: number): Promise<EarnInterest[] | null> {
+    return null;
+  }
+
+  /** Current stablecoin earn holdings + the venue's stablecoin earn product list (null = not supported) */
+  async fetchEarn(): Promise<{ holdings: EarnHolding[]; products: EarnProduct[] } | null> {
+    return null;
+  }
+
+  protected earnRecord(p: Omit<EarnInterest, 'id' | 'accountId' | 'exchange'> & { id: string }): EarnInterest {
+    return { ...p, id: `${this.account.id}:${p.id}`, accountId: this.account.id, exchange: this.account.exchange };
+  }
+
+  protected earnHolding(p: Omit<EarnHolding, 'accountId' | 'exchange' | 'productKey' | 'apr'>): EarnHolding {
+    return {
+      ...p, accountId: this.account.id, exchange: this.account.exchange,
+      productKey: `${this.account.exchange}:${p.productId}`,
+      apr: blendApr(p.amount, p.baseApr, p.tiers, p.tiersAdditive),
+    };
   }
 
   /** Build a venue ClosedTrade; pnl is net (fees included), fees negative = cost */
@@ -186,3 +211,38 @@ export function applyFunding(p: Position, q: FundingQuote | undefined): void {
   const sign = p.side === 'long' ? 1 : p.side === 'short' ? -1 : 0;
   p.nextFunding = -sign * p.marketValue * q.rate;
 }
+
+/** Stablecoins whose earn products / interest are tracked (≈ $1 each) */
+export const EARN_STABLES = new Set(['USDT', 'USDC', 'USD1', 'FDUSD', 'USDE', 'PYUSD', 'RLUSD', 'TUSD', 'DAI', 'USDS', 'USDG', 'USDTB', 'XUSD', 'BFUSD', 'USDD']);
+export const isEarnStable = (c: string | undefined | null): boolean => !!c && EARN_STABLES.has(c.toUpperCase());
+
+const HOUR_MS = 3_600_000;
+/**
+ * Accrual day (UTC) of a payment. Daily payouts land between ~18:00 UTC the same day (Bitget, UTC+8
+ * cut-off) and ~08:00 UTC the next day (Binance bonus, Bybit), so payment − 12 h falls on the day
+ * the interest was earned. Hourly payouts (OKX) pass `lagH` = 0.5.
+ */
+export const accrualDay = (paidMs: number, lagH = 12): string => new Date(paidMs - lagH * HOUR_MS).toISOString().slice(0, 10);
+
+/**
+ * Effective APR on `amount`: additive bands are bonuses on top of `base` for the part of the amount in
+ * the band; a ladder (not additive) charges each band's own rate on its part. null when nothing is known.
+ */
+export function blendApr(amount: number, base: number | null, tiers: EarnTier[], additive: boolean): number | null {
+  if (!(amount > 0)) return additive ? base : tiers[0]?.apr ?? base;
+  const part = (t: EarnTier) => Math.max(0, Math.min(amount, t.max ?? Infinity) - t.min);
+  if (additive || !tiers.length) {
+    if (base == null && !tiers.length) return null;
+    return (base ?? 0) + tiers.reduce((s, t) => s + t.apr * part(t), 0) / amount;
+  }
+  const covered = tiers.reduce((s, t) => s + part(t), 0);
+  const top = tiers[tiers.length - 1];
+  // Amount beyond the last band earns the last band's rate
+  return (tiers.reduce((s, t) => s + t.apr * part(t), 0) + top.apr * Math.max(0, amount - covered)) / amount;
+}
+
+/** "3%" / "3.5" (percent) → 0.03 / 0.035; '' → null */
+export const pct = (s: unknown): number | null => {
+  const v = parseFloat(String(s ?? '').replace('%', ''));
+  return Number.isFinite(v) ? v / 100 : null;
+};

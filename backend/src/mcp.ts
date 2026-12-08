@@ -7,6 +7,7 @@ import { cacheGetAll } from './cache.js';
 import { historyGet, metricsGet } from './history.js';
 import { tradesGet } from './trades.js';
 import { payoutsGet, transfersGet, transitAt } from './transfers.js';
+import { earnGet, tiersText } from './earn.js';
 import type { AccountSnapshot, ClosedTrade, ExchangeType, Position, TradeCategory } from './types.js';
 
 // Read-only MCP server (Streamable HTTP, stateless) over the same data as the dashboard, so Claude
@@ -388,6 +389,38 @@ function buildServer(): McpServer {
       inTransit: r2(t.inTransit),
       transfers: t.transfers.map((x) => ({ ...x, startedAt: new Date(x.startedAt).toISOString(), arrivedAt: x.arrivedAt ? new Date(x.arrivedAt).toISOString() : null })),
       cashOuts: p.payouts.map((x) => ({ ...x, time: new Date(x.time).toISOString() })),
+    });
+  });
+
+  server.registerTool('get_earn', {
+    title: 'Stablecoin earn: interest, holdings, products',
+    description: 'Stablecoin earn (savings) across venues: current holdings with effective APR, interest earned per accrual day (UTC), the venues\' stablecoin earn products (APR, bonus bands, term, availability) and recent product changes (new listings, APR / bonus / status changes). APRs are percent.',
+    inputSchema: {
+      days: z.number().int().min(1).max(365).optional().describe('Interest history window in days (default 30)'),
+      asset: z.string().optional().describe('Only this stablecoin, e.g. USDT or USDC'),
+    },
+    annotations: { readOnlyHint: true },
+  }, async ({ days, asset }) => {
+    const e = earnGet(days ?? 30);
+    const A = asset?.toUpperCase();
+    const keep = (a: string) => !A || a === A;
+    const p100 = (v: number | null | undefined) => r2(v == null ? null : v * 100, 3);
+    const byDay = new Map<string, number>();
+    for (const d of e.daily) if (keep(d.asset)) byDay.set(d.day, (byDay.get(d.day) ?? 0) + d.amount);
+    return json({
+      holdings: e.holdings.filter((h) => keep(h.asset)).map((h) => ({
+        accountId: h.accountId, exchange: h.exchange, asset: h.asset, type: h.type, amount: r2(h.amount), aprPct: p100(h.apr),
+        baseAprPct: p100(h.baseApr), bands: h.tiers.length ? tiersText(h.tiers, h.tiersAdditive) : undefined,
+      })),
+      interestByDay: [...byDay].sort().map(([day, usd]) => ({ day, usd: r2(usd, 4) })),
+      interestByAccount: Object.entries(e.daily.filter((d) => keep(d.asset)).reduce<Record<string, number>>((m, d) => { m[d.accountId] = (m[d.accountId] ?? 0) + d.amount; return m; }, {}))
+        .map(([accountId, usd]) => ({ accountId, usd: r2(usd, 4) })),
+      products: e.products.filter((p) => keep(p.asset) && !p.removed && p.available).sort((a, b) => (b.apr ?? 0) - (a.apr ?? 0)).map((p) => ({
+        exchange: p.exchange, asset: p.asset, type: p.type, name: p.name, aprPct: p100(p.apr), floating: p.aprFloating,
+        bands: p.tiers.length ? tiersText(p.tiers, p.tiersAdditive) : undefined, extra: p.extra, termDays: p.termDays, tag: p.tag,
+        held: p.held, firstSeen: new Date(p.firstSeen).toISOString(),
+      })),
+      recentChanges: e.events.filter((x) => keep(x.asset)).slice(0, 50).map((x) => ({ ...x, time: new Date(x.time).toISOString() })),
     });
   });
 

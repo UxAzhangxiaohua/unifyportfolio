@@ -14,6 +14,7 @@ import { STALE_MARKER } from './connectors/base.js';
 import { transfersObserve, transfersSince } from './transfers.js';
 import { tradesObserveVenue, tradesSince } from './trades.js';
 import { BACKFILL_DAYS, backfillSetNative, coverageGet, coverageMark } from './backfill.js';
+import { earnInit, startEarn } from './earn.js';
 
 function createConnector(account: AccountConfig): BaseConnector {
   switch (account.exchange) {
@@ -145,7 +146,12 @@ export function startScheduler(config: AppConfig): void {
     connector: createConnector(a),
     exchange: a.exchange,
     id: a.id,
+    label: a.label,
   }));
+
+  // Stablecoin earn interest + product watch (connectors without earn support return null)
+  earnInit(config.alerts);
+  startEarn(connectors.filter((c) => c.exchange !== 'mt5' && c.exchange !== 'ibkr'));
 
   // Group by exchange for staggered scheduling
   const grouped = new Map<ExchangeType, Array<{ connector: BaseConnector; id: string }>>();

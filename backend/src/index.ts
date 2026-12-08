@@ -11,7 +11,8 @@ import { historyDbClose } from './db.js';
 import { tradesGet, tradesInit } from './trades.js';
 import { payoutsGet, transfersGet, transfersInit, transitAt } from './transfers.js';
 import { registerMcp } from './mcp.js';
-import type { HyperliquidCredentials, PayoutsResponse, PortfolioResponse, TransfersResponse } from './types.js';
+import { earnGet } from './earn.js';
+import type { EarnResponse, HyperliquidCredentials, PayoutsResponse, PortfolioResponse, TransfersResponse } from './types.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.BACKEND_PORT) || 8189;
@@ -116,6 +117,13 @@ app.get('/api/trades', async () => {
 app.get('/api/payouts', async (): Promise<PayoutsResponse> => {
   if (!configLoaded) return { configured: false, payouts: [] };
   return payoutsGet();
+});
+
+// Stablecoin earn: interest per day, holdings, product watch (earn.ts)
+app.get<{ Querystring: { days?: string } }>('/api/earn', async (req): Promise<EarnResponse> => {
+  const days = Math.min(730, Math.max(1, Number(req.query.days) || 365));
+  if (!configLoaded) return { asOf: new Date().toISOString(), holdings: [], daily: [], balances: [], products: [], events: [], accounts: [] };
+  return earnGet(days);
 });
 
 // Deposits/withdrawals and internal transfers (last 14 days)

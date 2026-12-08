@@ -19,6 +19,7 @@ Multi-exchange trading portfolio dashboard that aggregates positions and balance
 - **Closed trades** — from each venue's own history (Bybit, Binance incl. options, OKX, Hyperliquid, Bitget, MT5 deals), split into XAU / Stock / Crypto / Option with PnL, win rate, payoff ratio, profit factor and per-instrument stats for 24H / 3D / 7D / 30D / All
 - **Deposits, withdrawals and cash-outs** — recent transfers with in-transit tracking, and all withdrawals to your own cash-out address(es)
 - **MCP server** — read-only interface so Claude can analyse the portfolio (see below)
+- **Earn** — stablecoin savings across Binance / OKX / Bybit / Bitget: daily interest (from each venue's payout history, by accrual day), holdings with effective APR (base + bonus bands), every venue's stablecoin earn products, and a watch that reports new products and APR / bonus / availability changes (page + Discord)
 - **Margin alerts** — Discord alerts for CFD margin levels
 
 ## Architecture

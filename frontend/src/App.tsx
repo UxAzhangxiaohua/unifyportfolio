@@ -3,6 +3,7 @@ import { Header, ErrorBanner } from './components/Header';
 import { PositionsPage } from './pages/PositionsPage';
 import { AccountsPage } from './pages/AccountsPage';
 import { TradesPage } from './pages/TradesPage';
+import { EarnPage } from './pages/EarnPage';
 import { tr, locale, useLang } from './lib/i18n';
 import { usePage } from './lib/route';
 
@@ -43,6 +44,7 @@ export default function App() {
         {page === 'positions' && <PositionsPage data={data} />}
         {page === 'accounts' && <AccountsPage data={data} />}
         {page === 'trades' && <TradesPage />}
+        {page === 'earn' && <EarnPage />}
         <footer className="text-center text-text-muted text-[11px] pt-2 pb-4">
           {tr('每 15 秒自动刷新', 'Auto-refresh every 15s')}{dataUpdatedAt > 0 && <> · {new Date(dataUpdatedAt).toLocaleTimeString(locale(), { hour12: false })}</>} · {tr('只读 API', 'Read-only API')}
         </footer>

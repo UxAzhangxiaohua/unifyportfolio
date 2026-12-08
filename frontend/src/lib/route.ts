@@ -1,9 +1,9 @@
 import { useSyncExternalStore } from 'react';
 
-// Hash routing for the three top-level pages (#/positions, #/accounts, #/trades) — no router
+// Hash routing for the top-level pages (#/positions, #/accounts, #/trades, #/earn) — no router
 // dependency; the hash survives a reload and works behind serve.cjs / any static host.
-export type Page = 'positions' | 'accounts' | 'trades';
-export const PAGES: Page[] = ['positions', 'accounts', 'trades'];
+export type Page = 'positions' | 'accounts' | 'trades' | 'earn';
+export const PAGES: Page[] = ['positions', 'accounts', 'trades', 'earn'];
 
 function parse(): Page {
   const h = location.hash.replace(/^#\/?/, '').split(/[/?]/)[0];

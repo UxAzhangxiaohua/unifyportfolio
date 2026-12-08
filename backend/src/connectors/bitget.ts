@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
-import { applyFunding, BaseConnector, cachedPublic, lower, num, stableCoin, type FundingQuote } from './base.js';
-import type { AccountConfig, AccountSnapshot, BitgetCredentials, CfdAccountState, ClosedTrade, FundFlow, Position, StableBalance } from '../types.js';
+import { accrualDay, applyFunding, BaseConnector, cachedPublic, isEarnStable, lower, num, pct, stableCoin, type FundingQuote } from './base.js';
+import type { AccountConfig, AccountSnapshot, BitgetCredentials, CfdAccountState, ClosedTrade, EarnHolding, EarnInterest, EarnProduct, EarnTier, FundFlow, Position, StableBalance } from '../types.js';
 import { guessCategory } from '../categories.js';
 
 // Bitget: V2 API for classic accounts, V3 for Unified Accounts (auto-detected). Read-only key is sufficient.
@@ -28,6 +28,15 @@ interface BitgetPosition {
   marginSize: string;
 }
 interface BitgetSavings { resultList: Array<{ productCoin: string; holdAmount: string }> }
+type BitgetEarnRecord = Record<string, string> & { orderId: string; coinName?: string; productCoin?: string; coin?: string; settleCoinName?: string; productId?: string; amount: string; ts: string };
+interface BitgetEarnProduct {
+  productId: string; coin: string; periodType: string; period: string; apyType: string; status: string; productLevel?: string;
+  apyList?: Array<Record<string, string>>;
+}
+interface BitgetEarnAsset {
+  productId: string; productCoin: string; periodType: string; holdAmount: string; lastProfit?: string; totalProfit?: string;
+  apy?: Array<Record<string, string>>;
+}
 // SharkFin rows: amount field name unverified, parsed defensively
 interface BitgetSharkfin { resultList: Array<Record<string, string>> }
 
@@ -552,6 +561,86 @@ export class BitgetConnector extends BaseConnector {
    * gross incl. fee, `fee` is negative, `recordId` is the chain tx hash). Classic: V2 wallet records
    * (same field semantics assumed; not verified against a classic account).
    */
+  /** Earn API generation: V3 for unified accounts (V2 rejects them with 40085), V2 for classic */
+  private earnApi(): 'v2' | 'v3' {
+    if (this.unified == null) throw new Error('account mode not detected yet');
+    return this.unified ? 'v3' : 'v2';
+  }
+
+  /** Savings interest (orderType pay_interest), flexible + fixed. Paid ~18:30 UTC for the UTC+8 day */
+  async fetchEarnInterest(sinceMs: number, untilMs: number): Promise<EarnInterest[]> {
+    const v = this.earnApi();
+    const out = new Map<string, EarnInterest>();
+    // No working cursor (idLessThan is ignored): a full page means split the window
+    const window = async (periodType: string, start: number, end: number): Promise<void> => {
+      const r = await this.signedGet<{ resultList?: BitgetEarnRecord[] }>(`/api/${v}/earn/savings/records`,
+        { periodType, orderType: 'pay_interest', startTime: String(start), endTime: String(end), limit: '100' });
+      const rows = r.resultList ?? [];
+      if (rows.length >= 100 && end - start > 60_000) {
+        const mid = Math.floor((start + end) / 2);
+        await window(periodType, start, mid);
+        await window(periodType, mid + 1, end);
+        return;
+      }
+      for (const row of rows) {
+        const coin = String(pick(row, 'coinName', 'productCoin', 'coin', 'settleCoinName')).toUpperCase();
+        if (!isEarnStable(coin)) continue;
+        const t = num(row.ts);
+        out.set(row.orderId, this.earnRecord({
+          id: `interest:${row.orderId}`, asset: coin, amount: num(row.amount), time: t, day: accrualDay(t),
+          productId: String(pick(row, 'productId') || coin), kind: periodType === 'fixed' ? 'locked' : 'interest',
+        }));
+      }
+    };
+    // ≤ 90 days per query
+    for (const periodType of ['flexible', 'fixed']) {
+      for (let start = sinceMs; start < untilMs; start += 89 * 86_400_000) {
+        await window(periodType, start, Math.min(untilMs, start + 89 * 86_400_000 - 1));
+      }
+    }
+    return [...out.values()];
+  }
+
+  async fetchEarn(): Promise<{ holdings: EarnHolding[]; products: EarnProduct[] }> {
+    const v = this.earnApi();
+    const [list, flexible, fixed] = await Promise.all([
+      this.signedGet<BitgetEarnProduct[]>(`/api/${v}/earn/savings/product`, {}),
+      this.signedGet<{ resultList?: BitgetEarnAsset[] }>(`/api/${v}/earn/savings/assets`, { periodType: 'flexible' }),
+      this.signedGet<{ resultList?: BitgetEarnAsset[] }>(`/api/${v}/earn/savings/assets`, { periodType: 'fixed' }).catch(() => ({ resultList: [] })),
+    ]);
+    const ladder = (rows: Array<Record<string, string>> | undefined, lo: string, hi: string): EarnTier[] =>
+      (rows ?? []).map((a) => ({ min: num(a[lo]), max: num(a[hi]) || null, apr: pct(a.currentApy) ?? 0 })).sort((a, b) => a.min - b.min);
+    const products: EarnProduct[] = [];
+    for (const p of list ?? []) {
+      if (!isEarnStable(p.coin)) continue;
+      const tiers = ladder(p.apyList, 'minStepVal', 'maxStepVal');
+      const fixedTerm = p.periodType === 'fixed';
+      products.push({
+        key: `bitget:${p.productId}`, exchange: 'bitget', productId: p.productId, asset: p.coin.toUpperCase(),
+        type: fixedTerm ? 'locked' : 'flexible',
+        apr: tiers[0]?.apr ?? null, aprFloating: false,
+        // A single band is just the rate; keep the list for ladders only
+        tiers: tiers.length > 1 ? tiers : [], tiersAdditive: false,
+        termDays: fixedTerm ? num(p.period) || null : null,
+        available: p.status === 'in_progress', status: p.status,
+        tag: p.productLevel && p.productLevel !== 'normal' ? p.productLevel : undefined,
+      });
+    }
+    const holdings: EarnHolding[] = [];
+    for (const [rows, type] of [[flexible.resultList, 'flexible'], [fixed.resultList, 'locked']] as const) {
+      for (const a of rows ?? []) {
+        if (!isEarnStable(a.productCoin) || num(a.holdAmount) < 0.01) continue;
+        const tiers = ladder(a.apy, 'minApy', 'maxApy');
+        holdings.push(this.earnHolding({
+          productId: a.productId, asset: a.productCoin.toUpperCase(), type, amount: num(a.holdAmount),
+          baseApr: tiers[0]?.apr ?? null, tiers, tiersAdditive: false,
+          yesterday: a.lastProfit != null ? num(a.lastProfit) : null, cumulative: a.totalProfit != null ? num(a.totalProfit) : null,
+        }));
+      }
+    }
+    return { holdings, products };
+  }
+
   async fetchFlows(sinceMs: number, untilMs = Date.now()): Promise<FundFlow[]> {
     // The record endpoints have no usable cursor here: a full page means more rows in the window,
     // so split it in half until every page is complete
