@@ -4,6 +4,8 @@
   "mt5PollIntervalSeconds": 60,
   "alerts": {
     "discordWebhook": "https://discord.com/api/webhooks/YOUR_WEBHOOK",
+    "earnAlerts": true,
+    "earnAprChangePts": 1,
     "marginLevels": [
       150,
       100,

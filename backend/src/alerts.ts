@@ -38,6 +38,9 @@ export function initAlerts(cfg: AlertsConfig | undefined): void {
   if (webhook) console.log(`[alerts] liquidation / MMR alerts ${liqAlertsOn ? 'on' : 'off (alerts.liquidationAlerts)'}`);
 }
 
+/** The configured Discord webhook (null when alerts are off / on the dev instance) */
+export const alertsWebhook = (): string | null => webhook;
+
 const tierOf = (lvl: number | null) => (lvl == null ? 0 : levels.filter((t) => lvl < t).length);
 
 export function checkMarginAlerts(s: AccountSnapshot): void {

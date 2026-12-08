@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
-import { applyFunding, BaseConnector, cachedPublic, lower, num, parseOptionSymbol, stableCoin, type FundingQuote } from './base.js';
-import type { AccountConfig, AccountSnapshot, BinanceCredentials, ClosedTrade, FundFlow, Position, StableBalance, TradeCategory } from '../types.js';
+import { accrualDay, applyFunding, BaseConnector, cachedPublic, isEarnStable, lower, num, parseOptionSymbol, stableCoin, type FundingQuote } from './base.js';
+import type { AccountConfig, AccountSnapshot, BinanceCredentials, ClosedTrade, EarnHolding, EarnInterest, EarnProduct, EarnTier, FundFlow, Position, StableBalance, TradeCategory } from '../types.js';
 import { guessCategory } from '../categories.js';
 
 const SPOT_BASE = 'https://api.binance.com';
@@ -468,6 +468,108 @@ export class BinanceConnector extends BaseConnector {
     });
   }
 
+  /** Simple Earn rewards: flexible real-time APR (stamped 23:59:59 of the accrual day) + tier bonus (paid next morning) + locked */
+  async fetchEarnInterest(sinceMs: number, untilMs: number): Promise<EarnInterest[]> {
+    const out = new Map<string, EarnInterest>();
+    const pages = async <T>(path: string, params: Record<string, string>, add: (r: T) => void) => {
+      // ≤ 30 days per query; `current` pages of 100
+      for (let start = sinceMs; start < untilMs; start += 30 * 86_400_000) {
+        const end = Math.min(untilMs, start + 30 * 86_400_000 - 1);
+        for (let current = 1; current < 50; current++) {
+          const r = await this.signed<EarnRows<T>>(SPOT_BASE, path, { ...params, startTime: String(start), endTime: String(end), current: String(current), size: '100' });
+          for (const row of r.rows ?? []) add(row);
+          if ((r.rows?.length ?? 0) < 100) break;
+        }
+      }
+    };
+    for (const type of ['REALTIME', 'BONUS', 'REWARDS'] as const) {
+      await pages<{ asset: string; rewards: string; productId: string; type: string; time: number }>(
+        '/sapi/v1/simple-earn/flexible/history/rewardsRecord', { type }, (r) => {
+          if (!isEarnStable(r.asset)) return;
+          const id = `flex:${type}:${r.productId}:${r.time}`;
+          out.set(id, this.earnRecord({ id, asset: r.asset.toUpperCase(), amount: num(r.rewards), time: num(r.time), day: accrualDay(num(r.time)), productId: r.productId, kind: type.toLowerCase() }));
+        });
+    }
+    await pages<{ positionId: string | number; time: number; asset: string; amount: string; type?: string }>(
+      '/sapi/v1/simple-earn/locked/history/rewardsRecord', {}, (r) => {
+        if (!isEarnStable(r.asset)) return;
+        const id = `locked:${r.positionId}:${r.time}:${r.type ?? ''}`;
+        out.set(id, this.earnRecord({ id, asset: r.asset.toUpperCase(), amount: num(r.amount), time: num(r.time), day: accrualDay(num(r.time)), productId: `locked:${r.positionId}`, kind: 'locked' }));
+      });
+    return [...out.values()];
+  }
+
+  async fetchEarn(): Promise<{ holdings: EarnHolding[]; products: EarnProduct[] }> {
+    type Flex = {
+      asset: string; productId: string; latestAnnualPercentageRate: string; tierAnnualPercentageRate?: Record<string, string>;
+      airDropPercentageRate?: string; canPurchase?: boolean; isSoldOut?: boolean; status: string; minPurchaseAmount?: string;
+    };
+    type FlexPos = Flex & { totalAmount: string; yesterdayRealTimeRewards?: string; cumulativeTotalRewards?: string };
+    type Locked = {
+      projectId: string;
+      detail: { asset: string; duration: number; isSoldOut: boolean; apr: string; status: string; extraRewardAsset?: string; extraRewardAPR?: string; boostApr?: string };
+      quota?: { totalPersonalQuota?: string; minimum?: string };
+    };
+    type LockedPos = { positionId: string | number; projectId: string; asset: string; amount: string; duration: string; APY?: string; apy?: string; rewardAmt?: string; extraRewardAPR?: string; boostApr?: string };
+    // Whole lists, paged (a per-coin query each would cost ~30 requests of weight 150 per scan)
+    const all = async <T>(path: string): Promise<T[]> => {
+      const rows: T[] = [];
+      for (let current = 1; current <= 20; current++) {
+        const r = await this.signed<EarnRows<T>>(SPOT_BASE, path, { current: String(current), size: '100' });
+        rows.push(...(r.rows ?? []));
+        if ((r.rows?.length ?? 0) < 100 || rows.length >= r.total) break;
+      }
+      return rows;
+    };
+    const [flexPos, lockedPos, flexList, lockedList] = await Promise.all([
+      all<FlexPos>('/sapi/v1/simple-earn/flexible/position'),
+      all<LockedPos>('/sapi/v1/simple-earn/locked/position'),
+      all<Flex>('/sapi/v1/simple-earn/flexible/list'),
+      all<Locked>('/sapi/v1/simple-earn/locked/list'),
+    ]);
+    const products: EarnProduct[] = [];
+    for (const f of flexList) {
+      if (!isEarnStable(f.asset)) continue;
+      const air = num(f.airDropPercentageRate);
+      products.push({
+        key: `binance:${f.productId}`, exchange: 'binance', productId: f.productId, asset: f.asset.toUpperCase(), type: 'flexible',
+        apr: num(f.latestAnnualPercentageRate), aprFloating: true, tiers: binanceTiers(f.tierAnnualPercentageRate), tiersAdditive: true,
+        extra: air > 0 ? `airdrop ${(air * 100).toFixed(2)}%` : undefined,
+        termDays: null, available: f.canPurchase !== false && !f.isSoldOut, status: f.status, minAmount: num(f.minPurchaseAmount) || null,
+      });
+    }
+    for (const l of lockedList) {
+      const d = l.detail;
+      if (!d || !isEarnStable(d.asset)) continue;
+      const extra = [num(d.extraRewardAPR) > 0 ? `+${(num(d.extraRewardAPR) * 100).toFixed(2)}% ${d.extraRewardAsset ?? ''}`.trim() : '', num(d.boostApr) > 0 ? `boost ${(num(d.boostApr) * 100).toFixed(2)}%` : '']
+        .filter(Boolean).join(' · ');
+      products.push({
+        key: `binance:${l.projectId}`, exchange: 'binance', productId: l.projectId, asset: d.asset.toUpperCase(), type: 'locked',
+        apr: num(d.apr), aprFloating: false, tiers: [], tiersAdditive: true, extra: extra || undefined,
+        termDays: num(d.duration) || null, available: !d.isSoldOut && d.status !== 'END', status: d.status,
+        minAmount: num(l.quota?.minimum) || null, quotaLeft: l.quota?.totalPersonalQuota != null ? num(l.quota.totalPersonalQuota) : null,
+      });
+    }
+    const holdings: EarnHolding[] = [];
+    for (const p of flexPos) {
+      if (!isEarnStable(p.asset) || num(p.totalAmount) < 0.01) continue;
+      holdings.push(this.earnHolding({
+        productId: p.productId, asset: p.asset.toUpperCase(), type: 'flexible', amount: num(p.totalAmount),
+        baseApr: num(p.latestAnnualPercentageRate), tiers: binanceTiers(p.tierAnnualPercentageRate), tiersAdditive: true,
+        yesterday: null, cumulative: p.cumulativeTotalRewards != null ? num(p.cumulativeTotalRewards) : null,
+      }));
+    }
+    for (const p of lockedPos) {
+      if (!isEarnStable(p.asset) || num(p.amount) < 0.01) continue;
+      const apr = num(p.APY ?? p.apy) + num(p.extraRewardAPR) + num(p.boostApr);
+      holdings.push(this.earnHolding({
+        productId: p.projectId, asset: p.asset.toUpperCase(), type: 'locked', amount: num(p.amount),
+        baseApr: apr, tiers: [], tiersAdditive: true, cumulative: p.rewardAmt != null ? num(p.rewardAmt) : null,
+      }));
+    }
+    return { holdings, products };
+  }
+
   private async publicGet<T>(path: string, params: Record<string, string> = {}): Promise<T> {
     const qs = new URLSearchParams(params).toString();
     const res = await fetch(`${OPTIONS_BASE}${path}${qs ? `?${qs}` : ''}`);
@@ -524,4 +626,16 @@ function binanceCategory(symbol: string, m: { underlyingType: string; sub: strin
   // INDEX covers crypto indices (BTCDOM, DEFI) as well as TradFi ones
   if (t === 'INDEX') return m.sub.includes('TradFi') ? 'stock' : 'crypto';
   return 'crypto';
+}
+
+/** { "0-5000USDC": "0.03" } → bonus bands (on top of the real-time APR) */
+function binanceTiers(t: Record<string, string> | undefined): EarnTier[] {
+  const out: EarnTier[] = [];
+  for (const [k, v] of Object.entries(t ?? {})) {
+    const m = k.match(/^([\d.]+)-([\d.]+)/);
+    const above = k.match(/^>?\s*([\d.]+)/);
+    if (m) out.push({ min: num(m[1]), max: num(m[2]), apr: num(v) });
+    else if (above) out.push({ min: num(above[1]), max: null, apr: num(v) });
+  }
+  return out.sort((a, b) => a.min - b.min);
 }

@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
-import { applyFunding, BaseConnector, cachedPublic, lower, num, parseOptionSymbol, stableCoin, type FundingQuote } from './base.js';
-import type { AccountConfig, AccountSnapshot, BybitCredentials, ClosedTrade, FundFlow, Position, StableBalance, TradeCategory } from '../types.js';
+import { accrualDay, applyFunding, BaseConnector, cachedPublic, isEarnStable, lower, num, parseOptionSymbol, pct, stableCoin, type FundingQuote } from './base.js';
+import type { AccountConfig, AccountSnapshot, BybitCredentials, ClosedTrade, EarnHolding, EarnInterest, EarnProduct, EarnTier, FundFlow, Position, StableBalance, TradeCategory } from '../types.js';
 import { guessCategory } from '../categories.js';
 
 // Bybit V5 API (Unified Trading Account). Read-only key is sufficient.
@@ -84,7 +84,14 @@ interface BybitFundCoin { coin: string; walletBalance: string }
 interface BybitAssetOverview {
   list: Array<{ accountType: string; totalEquity: string; coinDetail?: Array<{ coin: string; equity: string }> }>;
 }
-interface BybitEarnPos { coin: string; amount: string }
+interface BybitEarnPos { coin: string; amount: string; productId?: string; totalPnl?: string; yesterdayYield?: string }
+interface BybitEarnYield { id: string; productId: string; coin: string; amount: string; yieldType: string; status: string; createdAt: string }
+interface BybitEarnProduct {
+  category: string; productId: string; coin: string; estimateApr: string; status: string; minStakeAmount?: string; duration?: string; term?: number;
+  hasTieredApr?: boolean; tierAprDetails?: Array<{ min: string; max: string; estimateApr: string }>;
+  bonusEvents?: Array<Record<string, unknown>>; remainingPoolAmount?: string; swapCoin?: string;
+}
+const EARN_CATEGORIES = [['FlexibleSaving', 'flexible'], ['OnChain', 'onchain']] as const;
 
 interface BybitWithdrawal { withdrawId: string; coin: string; chain: string; amount: string; withdrawFee: string; toAddress: string; txID: string; status: string; createTime: string; updateTime: string }
 interface BybitDeposit { id: string; coin: string; chain: string; amount: string; toAddress: string; txID: string; status: number; successAt: string }
@@ -376,6 +383,68 @@ export class BybitConnector extends BaseConnector {
       }
     }
     return out;
+  }
+
+  /** /v5/earn/yield — daily payouts (≈ 00:50 UTC for the previous day); ≤ 30 days per query */
+  async fetchEarnInterest(sinceMs: number, untilMs: number): Promise<EarnInterest[]> {
+    const out = new Map<string, EarnInterest>();
+    for (const [category, type] of EARN_CATEGORIES) {
+      for (let start = sinceMs; start < untilMs; start += 30 * 86_400_000) {
+        const end = Math.min(untilMs, start + 30 * 86_400_000 - 1);
+        const rows = await this.paged<BybitEarnYield>('/v5/earn/yield', { category, startTime: String(start), endTime: String(end) });
+        for (const r of rows) {
+          if (!isEarnStable(r.coin) || (r.status && r.status !== 'Success')) continue;
+          const t = num(r.createdAt);
+          out.set(r.id, this.earnRecord({
+            id: `yield:${r.id}`, asset: r.coin.toUpperCase(), amount: num(r.amount), time: t, day: accrualDay(t),
+            productId: r.productId, kind: type === 'onchain' ? 'onchain' : r.yieldType === 'Normal' ? 'interest' : (r.yieldType || 'interest').toLowerCase(),
+          }));
+        }
+      }
+    }
+    return [...out.values()];
+  }
+
+  async fetchEarn(): Promise<{ holdings: EarnHolding[]; products: EarnProduct[] }> {
+    const products: EarnProduct[] = [];
+    const holdings: EarnHolding[] = [];
+    for (const [category, type] of EARN_CATEGORIES) {
+      const [list, pos] = await Promise.all([
+        cachedPublic(`bybit:earn:${category}`, 60_000, () => this.publicGet<{ list: BybitEarnProduct[] }>('/v5/earn/product', { category })),
+        this.signedGet<{ list: BybitEarnPos[] }>('/v5/earn/position', { category }),
+      ]);
+      const byId = new Map<string, EarnProduct>();
+      for (const p of list.list ?? []) {
+        if (!isEarnStable(p.coin)) continue;
+        const base = pct(p.estimateApr);
+        // Tier rates include the base rate: store the bonus on top of it
+        const tiers: EarnTier[] = (p.hasTieredApr ? p.tierAprDetails ?? [] : [])
+          .map((t) => ({ min: num(t.min), max: num(t.max) > 0 ? num(t.max) : null, apr: Math.max(0, (pct(t.estimateApr) ?? 0) - (base ?? 0)) }))
+          .filter((t) => t.apr > 1e-6)
+          .sort((a, b) => a.min - b.min);
+        const bonus = (p.bonusEvents ?? []).map((e) => JSON.stringify(e)).join(' ');
+        const prod: EarnProduct = {
+          key: `bybit:${p.productId}`, exchange: 'bybit', productId: p.productId, asset: p.coin.toUpperCase(), type,
+          name: p.swapCoin ? `via ${p.swapCoin}` : undefined,
+          apr: base, aprFloating: true, tiers, tiersAdditive: true, extra: bonus ? `bonus ${bonus.substring(0, 200)}` : undefined,
+          termDays: num(p.term) || null, available: p.status === 'Available', status: p.status,
+          minAmount: num(p.minStakeAmount) || null,
+          quotaLeft: p.remainingPoolAmount && num(p.remainingPoolAmount) >= 0 ? num(p.remainingPoolAmount) : null,
+        };
+        products.push(prod);
+        byId.set(p.productId, prod);
+      }
+      for (const h of pos.list ?? []) {
+        if (!isEarnStable(h.coin) || num(h.amount) < 0.01) continue;
+        const prod = h.productId ? byId.get(h.productId) : undefined;
+        holdings.push(this.earnHolding({
+          productId: h.productId ?? h.coin, asset: h.coin.toUpperCase(), type, amount: num(h.amount),
+          baseApr: prod?.apr ?? null, tiers: prod?.tiers ?? [], tiersAdditive: true,
+          yesterday: h.yesterdayYield != null ? num(h.yesterdayYield) : null, cumulative: h.totalPnl != null ? num(h.totalPnl) : null,
+        }));
+      }
+    }
+    return { holdings, products };
   }
 
   /** All rows of a cursor-paginated list endpoint */

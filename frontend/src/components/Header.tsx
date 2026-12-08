@@ -10,6 +10,7 @@ const TABS: Array<{ key: Page; label: () => string }> = [
   { key: 'positions', label: () => tr('仓位', 'Positions') },
   { key: 'accounts', label: () => tr('账户', 'Accounts') },
   { key: 'trades', label: () => tr('交易', 'Trades') },
+  { key: 'earn', label: () => tr('理财', 'Earn') },
 ];
 
 /** Sticky top bar: logo · page tabs · account status · language */
