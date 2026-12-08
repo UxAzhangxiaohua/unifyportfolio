@@ -1,10 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import type { EarnEvent, EarnHolding, EarnProductView, EarnResponse, EarnTier, ExchangeType } from '../types';
 import { useEarn } from '../hooks/usePortfolio';
 import { Tile } from '../components/KpiRow';
 import { CardHeader, EmptyState, ExchangeTag, Segmented } from '../components/ui';
 import { EarnInterestChart, fmtInterest, type DayBar } from '../components/EarnInterestChart';
-import { EXCHANGES } from '../lib/exchanges';
+import { EXCHANGES, earnUrl } from '../lib/exchanges';
 import { fmtUSD, timeAgo } from '../lib/format';
 import { tr, locale } from '../lib/i18n';
 
@@ -26,6 +26,18 @@ const pct = (v: number | null | undefined, d = 2) => (v == null || !Number.isFin
 const amt = (n: number | null) => (n == null ? '∞' : n >= 1e6 ? `${+(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${+(n / 1e3).toFixed(1)}K` : `${+n.toFixed(2)}`);
 const typeLabel = (t: EarnHolding['type'], term?: number | null) =>
   t === 'flexible' ? tr('活期', 'Flexible') : t === 'locked' ? (term ? tr(`定期 ${term} 天`, `Locked ${term}d`) : tr('定期', 'Locked')) : tr('链上', 'On-chain');
+
+/** Product label linking to the venue's earn page (new tab) */
+function ProductLink({ exchange, type, asset, children }: { exchange: ExchangeType; type: EarnHolding['type']; asset: string; children: ReactNode }) {
+  const url = earnUrl(exchange, type, asset);
+  if (!url) return <>{children}</>;
+  return (
+    <a href={url} target="_blank" rel="noopener noreferrer" className="hover:text-accent hover:underline underline-offset-2"
+      title={tr(`在 ${EXCHANGES[exchange].name} 打开`, `Open on ${EXCHANGES[exchange].name}`)}>
+      {children}<span className="ml-1 text-text-muted">↗</span>
+    </a>
+  );
+}
 
 /** "基础 1.67% + 3.00% ≤5K" / ladder "6.00% ≤300 · 2.48% 300–1M" */
 function bandsText(base: number | null, tiers: EarnTier[], additive: boolean): string {
@@ -168,7 +180,7 @@ function HoldingsTable({ holdings, labels, daily, yesterday }: {
                     <td className="font-medium">{h.asset}</td>
                     <td className="r num">{fmtUSD(h.amount, { decimals: true })}</td>
                     <td className="r num font-semibold">{pct(h.apr)}</td>
-                    <td className="text-text-secondary">{typeLabel(h.type)}</td>
+                    <td className="text-text-secondary"><ProductLink exchange={h.exchange} type={h.type} asset={h.asset}>{typeLabel(h.type)}</ProductLink></td>
                     <td className="text-text-muted text-[12px]">{bandsText(h.baseApr, h.tiers, h.tiersAdditive) || (h.baseApr != null ? `${tr('浮动', 'floating')} ${pct(h.baseApr)}` : '—')}</td>
                     <td className="r num">{h.apr != null ? fmtInterest((h.amount * h.apr) / 365) : '—'}</td>
                     <td className="r num text-text-secondary">{y == null ? '—' : fmtInterest(y)}</td>
@@ -226,7 +238,7 @@ function ProductRadar({ products, events, holdings }: { products: EarnProductVie
                     <td className="font-medium">{p.asset}</td>
                     <td className={`r num font-semibold ${better ? 'text-profit' : ''}`} title={better ? tr('高于你当前该币种最高年化 1pt 以上', '≥ 1 pt above your best rate on this coin') : undefined}>{pct(best.apr)}</td>
                     <td className="num text-text-muted text-[12px]">{best.cap != null ? `≤ ${amt(best.cap)}` : p.tiers.length ? tr('不限', 'no cap') : ''}</td>
-                    <td className="text-text-secondary">{typeLabel(p.type, p.termDays)}{p.name ? <span className="text-text-muted"> · {p.name}</span> : null}</td>
+                    <td className="text-text-secondary"><ProductLink exchange={p.exchange} type={p.type} asset={p.asset}>{typeLabel(p.type, p.termDays)}{p.name ? <span className="text-text-muted"> · {p.name}</span> : null}</ProductLink></td>
                     <td className="r num text-text-secondary">{p.tiers.length && p.tiersAdditive ? pct(p.apr) : p.aprFloating ? `~${pct(p.apr)}` : pct(p.apr)}</td>
                     <td className="text-[12px]">
                       <span className="inline-flex flex-wrap gap-1 items-center">
@@ -287,7 +299,7 @@ function EventsFeed({ events, products }: { events: EarnEvent[]; products: EarnP
                 <span>{icon}</span>
                 <ExchangeTag exchange={e.exchange} />
                 <span className="font-medium">{e.asset}</span>
-                <span className="text-text-muted">{typeLabel(e.type, p?.termDays)}{e.name ? ` · ${e.name}` : ''}</span>
+                <span className="text-text-muted"><ProductLink exchange={e.exchange} type={e.type} asset={e.asset}>{typeLabel(e.type, p?.termDays)}{e.name ? ` · ${e.name}` : ''}</ProductLink></span>
                 {e.held && <span className="chip !text-profit !border-profit/40">{tr('持有中', 'held')}</span>}
                 <span className="text-text-secondary num">{text}</span>
               </div>

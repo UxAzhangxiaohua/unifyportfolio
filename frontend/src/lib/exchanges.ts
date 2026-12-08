@@ -13,5 +13,19 @@ export const EXCHANGES: Record<ExchangeType, { name: string; short: string; colo
 
 export const EXCHANGE_ORDER: ExchangeType[] = ['binance', 'okx', 'bybit', 'bitget', 'hyperliquid', 'mt5', 'ibkr'];
 
+/**
+ * Venue page for an earn product (checked 2026-12-08). Only Binance has a per-coin page; Bitget,
+ * Bybit and OKX open their product-category list (Bitget's ?productCoin= does not filter it).
+ */
+export function earnUrl(exchange: ExchangeType, type: 'flexible' | 'locked' | 'onchain', asset: string): string | null {
+  switch (exchange) {
+    case 'binance': return `https://www.binance.com/en/earn/${encodeURIComponent(asset.toUpperCase())}`;
+    case 'bitget': return type === 'onchain' ? 'https://www.bitget.com/finance/onchain-earn' : 'https://www.bitget.com/finance/savings';
+    case 'bybit': return type === 'onchain' ? 'https://www.bybit.com/en/earn/on-chain-earn/' : 'https://www.bybit.com/en/earn/easy-earn/';
+    case 'okx': return type === 'onchain' ? 'https://www.okx.com/earn/onchain-earn' : 'https://www.okx.com/earn/simple-earn';
+    default: return null;
+  }
+}
+
 export const locationLabel = (l: 'trading' | 'funding' | 'earn') =>
   ({ trading: tr('交易账户', 'Trading'), funding: tr('资金账户', 'Funding'), earn: tr('理财', 'Earn') })[l];
